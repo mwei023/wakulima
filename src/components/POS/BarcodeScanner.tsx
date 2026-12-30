@@ -25,6 +25,22 @@ export const BarcodeScanner: React.FC<BarcodeScannerProps> = ({ onScan, onClose 
   }, []);
 
   const startScanning = async () => {
+    // Camera access (getUserMedia / enumerateDevices) is a secure-context API:
+    // over plain http on a LAN address the browser hides navigator.mediaDevices
+    // entirely, and zxing would only report "Can't enumerate devices".
+    if (!window.isSecureContext || !navigator.mediaDevices) {
+      const message =
+        'The camera needs a secure origin. Open the app over https:// or on localhost, then try again — typing the barcode works everywhere.';
+      setCameraError(message);
+      setIsScanning(false);
+      toast({
+        title: "Camera unavailable",
+        description: message,
+        variant: "destructive"
+      });
+      return;
+    }
+
     try {
       setCameraError('');
       setIsScanning(true);

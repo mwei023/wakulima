@@ -1,0 +1,9 @@
+{
+  "name": "wakulima-sync-api",
+  "private": true,
+  "type": "module",
+  "description": "Wakulima sync API runtime deps only. The till's frontend deps are irrelevant to this service; installing them into the image was baggage.",
+  "dependencies": {
+    "pg": "^8.23.1"
+  }
+}

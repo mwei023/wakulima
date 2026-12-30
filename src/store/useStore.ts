@@ -1,16 +1,19 @@
 import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
-import { Product, Customer, Sale, CartItem, PendingOrder } from '@/types';
-import { mockPendingOrders } from '@/data/mockData';
-import { offlineManager, db, seedLocal, processLocalSale, voidLocalSale, createSyncedRecord, updateSyncedRecord, createStockAdjustment, createCreditPayment } from '@/lib/db';
+import { Product, Customer, Sale, CartItem, PendingOrder, PurchaseOrder, Shift } from '@/types';
+import { offlineManager, db, seedLocal, processLocalSale, voidLocalSale, createSyncedRecord, updateSyncedRecord, createStockAdjustment, createCreditPayment, type LocalReturn, createPurchaseOrder, receivePurchaseOrder, cancelPurchaseOrder, openShift, closeShift, getActiveShift } from '@/lib/db';
 import { logSaleTransaction, createAuditLog } from '@/lib/auditLog';
 import { STORE_ID } from '@/lib/backend';
+import { newId } from '@/lib/ids';
 
 interface StoreState {
   // Data
   products: Product[];
   customers: Customer[];
   sales: Sale[];
+  returns: LocalReturn[];
+  purchaseOrders: PurchaseOrder[];
+  shifts: Shift[];
   pendingOrders: PendingOrder[];
   currentStoreId: string | null;
 
@@ -39,6 +42,16 @@ interface StoreState {
   updateStock: (productId: string, newQuantity: number) => Promise<void>;
   addProduct: (product: Product) => Promise<void>;
   updateProduct: (product: Product) => Promise<void>;
+
+  // Purchase order actions
+  createPurchaseOrderAction: (input: { supplier_name: string; items: { product_id: string; product_name: string; quantity: number; cost_price: number }[] }) => Promise<PurchaseOrder | null>;
+  receivePurchaseOrderAction: (input: { purchase_order_id: string; received: { item_id: string; received_quantity: number }[] }) => Promise<PurchaseOrder | null>;
+  cancelPurchaseOrderAction: (purchaseOrderId: string) => Promise<void>;
+
+  // Shift actions
+  openShiftAction: (openingFloat: number) => Promise<Shift | null>;
+  closeShiftAction: (shiftId: string, closingCash: number, notes?: string) => Promise<Shift | null>;
+  getActiveShiftAction: () => Promise<Shift | null>;
 
   // Customer actions
   addCustomer: (customer: Omit<Customer, 'id' | 'created_at'>) => void;
@@ -96,6 +109,9 @@ export const useStore = create<StoreState>()(
       products: [],
       customers: [],
       sales: [],
+      returns: [],
+      purchaseOrders: [],
+      shifts: [],
       pendingOrders: [],
       currentStoreId: null,
       cart: [],
@@ -106,16 +122,22 @@ export const useStore = create<StoreState>()(
       loadData: async () => {
         try {
           await seedLocal();
-          const [products, customers, sales] = await Promise.all([
+          const [products, customers, sales, returns, purchaseOrders, shifts] = await Promise.all([
             db.localProducts.toArray(),
             db.localCustomers.toArray(),
             db.localSales.orderBy('timestamp').reverse().toArray(),
+            db.localReturns.toArray(),
+            db.localPurchaseOrders.orderBy('created_at').reverse().toArray(),
+            db.localShifts.orderBy('opened_at').reverse().toArray(),
           ]);
           set({
             products,
             customers,
             sales,
-            pendingOrders: mockPendingOrders,
+            returns,
+            purchaseOrders,
+            shifts,
+            pendingOrders: [],
             currentStoreId: STORE_ID,
             // Always default to walk-in so credit is never silently billed to
             // a registered customer. IndexedDB sorts string ids lexicographically,
@@ -188,7 +210,7 @@ export const useStore = create<StoreState>()(
       },
 
       // Sales actions (atomic local transaction: stock + credit checked together)
-      completeSale: async (paymentMethod: 'cash' | 'mpesa' | 'credit', mpesaReference?: string) => {
+      completeSale: async (paymentMethod: 'cash' | 'mpesa' | 'credit', mpesaReference?: string): Promise<string | null> => {
         const { cart, selectedCustomer, products } = get();
 
         const validCart = cart.filter(item => item.product?.id && typeof item.product.id === 'string' && item.product.id !== '');
@@ -203,25 +225,25 @@ export const useStore = create<StoreState>()(
 
         if (paymentMethod === 'credit') {
           if (!selectedCustomer || selectedCustomer.id === 'walk-in') {
-            return 'Credit sales require a registered customer';
+            return null;
           }
           if (selectedCustomer.outstanding_balance + totalAmount > selectedCustomer.credit_limit) {
-            return 'Sale exceeds customer credit limit';
+            return null;
           }
         }
 
         for (const item of validCart) {
           const product = products.find(p => p.id === item.product.id);
           if (!product) {
-            return `Product ${item.product.name} not found`;
+            return null;
           }
           if (item.quantity > product.stock_quantity) {
-            return `Insufficient stock for ${item.product.name}. Available: ${product.stock_quantity}, Requested: ${item.quantity}`;
+            return null;
           }
         }
 
         if (!validCart.every(item => isValidProduct(item.product))) {
-          return 'Some items in your cart have invalid product data. Please refresh and try again.';
+          return null;
         }
 
         try {
@@ -240,8 +262,7 @@ export const useStore = create<StoreState>()(
             mpesaReference
           );
 
-          const { products: freshProducts, customers: freshCustomers, sales: freshSales } =
-            await refreshFromDb(set as (partial: Partial<StoreState>) => void);
+          await refreshFromDb(set as (partial: Partial<StoreState>) => void);
 
           set({ cart: [] });
           await logSaleTransaction(saleId, {
@@ -251,9 +272,9 @@ export const useStore = create<StoreState>()(
             items: validCart.length
           });
 
-          return null; // Success
+          return saleId;
         } catch (error: unknown) {
-          return error instanceof Error ? error.message : 'Sale failed';
+          return null;
         }
       },
 
@@ -291,7 +312,7 @@ export const useStore = create<StoreState>()(
       addProduct: async (product: Product) => {
         const newProduct: Product = {
           ...product,
-          id: product.id && product.id !== '' ? product.id : crypto.randomUUID(),
+          id: product.id && product.id !== '' ? product.id : newId(),
           store_id: STORE_ID,
           created_at: new Date().toISOString(),
           updated_at: new Date().toISOString()
@@ -308,11 +329,13 @@ export const useStore = create<StoreState>()(
         set({ products: products.map(p => (p.id === product.id ? product : p)) });
 
         // Profile fields ONLY (ADR-002 §3): stock_quantity is derived and
-        // moves by adjustment events, never by a profile edit.
+        // moves by adjustment events, never by a profile edit. Preserve the
+        // live state stock so a profile edit never clobbers it with the DB's
+        // older value.
         const { stock_quantity: _stock, device_id: _dev, device_seq: _seq, deleted_at: _del, ...profilePatch } = product;
         void _stock; void _dev; void _seq; void _del;
-        const stamped = await updateSyncedRecord('products', product.id, profilePatch);
-        if (stamped) set({ products: products.map(p => (p.id === product.id ? stamped : p)) });
+        const stamped = await updateSyncedRecord<Product>('products', product.id, profilePatch);
+        if (stamped) set({ products: products.map(p => (p.id === product.id ? { ...stamped, stock_quantity: p.stock_quantity } : p)) });
         if (old && old.selling_price !== product.selling_price) {
           await createAuditLog({
             action: 'UPDATE_PRICE',
@@ -324,11 +347,78 @@ export const useStore = create<StoreState>()(
         }
       },
 
+      // Purchase order actions
+      createPurchaseOrderAction: async (input) => {
+        try {
+          const po = await createPurchaseOrder(input);
+          set({ purchaseOrders: [po, ...get().purchaseOrders] });
+          return po;
+        } catch (error) {
+          console.error('Create purchase order failed:', error);
+          return null;
+        }
+      },
+
+      receivePurchaseOrderAction: async (input) => {
+        try {
+          const po = await receivePurchaseOrder(input);
+          set({ purchaseOrders: get().purchaseOrders.map(p => (p.id === po.id ? po : p)) });
+          // Refresh products since stock/cost changed
+          await get().loadData();
+          return po;
+        } catch (error) {
+          console.error('Receive purchase order failed:', error);
+          return null;
+        }
+      },
+
+      cancelPurchaseOrderAction: async (purchaseOrderId) => {
+        try {
+          await cancelPurchaseOrder(purchaseOrderId);
+          set({ purchaseOrders: get().purchaseOrders.map(p => (p.id === purchaseOrderId ? { ...p, status: 'cancelled' } : p)) });
+        } catch (error) {
+          console.error('Cancel purchase order failed:', error);
+        }
+      },
+
+      // Shift actions
+      openShiftAction: async (openingFloat) => {
+        try {
+          const shift = await openShift({ opening_float: openingFloat });
+          set({ shifts: [shift, ...get().shifts] });
+          return shift;
+        } catch (error) {
+          console.error('Open shift failed:', error);
+          return null;
+        }
+      },
+
+      closeShiftAction: async (shiftId, closingCash, notes) => {
+        try {
+          const shift = await closeShift({ shift_id: shiftId, closing_cash: closingCash, notes });
+          set({ shifts: get().shifts.map(s => (s.id === shiftId ? shift : s)) });
+          return shift;
+        } catch (error) {
+          console.error('Close shift failed:', error);
+          return null;
+        }
+      },
+
+      getActiveShiftAction: async () => {
+        try {
+          return await getActiveShift();
+        } catch (error) {
+          console.error('Get active shift failed:', error);
+          return null;
+        }
+      },
+
       // Customer actions
       addCustomer: (customerData) => {
+        if (customerData.credit_limit < 0) throw new Error('Credit limit cannot be negative');
         const newCustomer: Customer = {
           ...customerData,
-          id: crypto.randomUUID(),
+          id: newId(),
           created_at: new Date().toISOString()
         };
         set({ customers: [...get().customers, newCustomer] });

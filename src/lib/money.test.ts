@@ -1,12 +1,12 @@
 import { describe, it, expect, beforeEach } from 'vitest';
 import {
   db,
-  seedLocal,
   processLocalSale,
   nextSeq,
   RECEIPT_SEQ_KEY,
 } from '@/lib/db';
 import { STORE_ID } from '@/lib/backend';
+import { seedTestFixtures } from '@/test/fixtures';
 import { kesToCents, centsToKes, formatCurrency } from '@/lib/utils';
 
 async function clearAll() {
@@ -26,7 +26,7 @@ async function clearAll() {
 
 beforeEach(async () => {
   await clearAll();
-  await seedLocal();
+  await seedTestFixtures();
 });
 
 describe('integer-cents money', () => {
@@ -60,43 +60,47 @@ describe('integer-cents money', () => {
 });
 
 describe('M-Pesa reference handling', () => {
-  it('rejects an mpesa sale without a reference and stores a trimmed one', async () => {
+  it('rejects an mpesa sale without a reference and normalises a valid code', async () => {
     const product = (await db.localProducts.toArray())[0];
+    const line = [{ product_id: product.id, product_name: product.name, quantity: 1, unit_price: product.selling_price, total_line: product.selling_price }];
 
     await expect(
-      processLocalSale(
-        STORE_ID,
-        null,
-        'mpesa',
-        [{ product_id: product.id, product_name: product.name, quantity: 1, unit_price: product.selling_price, total_line: product.selling_price }],
-        product.selling_price
-      )
+      processLocalSale(STORE_ID, null, 'mpesa', line, product.selling_price)
     ).rejects.toThrow(/M-Pesa reference is required/);
 
     const saleId = await processLocalSale(
       STORE_ID,
       null,
       'mpesa',
-      [{ product_id: product.id, product_name: product.name, quantity: 1, unit_price: product.selling_price, total_line: product.selling_price }],
+      line,
       product.selling_price,
-      '  QGH7X2M9NP  '
+      '  qgh7 x2m9-np  '
     );
     const sale = (await db.localSales.get(saleId))!;
     expect(sale.mpesa_reference).toBe('QGH7X2M9NP');
   });
 
-  it('rejects references longer than 32 characters', async () => {
+  it('rejects an invalid confirmation code (phone number or wrong length)', async () => {
     const product = (await db.localProducts.toArray())[0];
+    const line = [{ product_id: product.id, product_name: product.name, quantity: 1, unit_price: product.selling_price, total_line: product.selling_price }];
     await expect(
-      processLocalSale(
-        STORE_ID,
-        null,
-        'mpesa',
-        [{ product_id: product.id, product_name: product.name, quantity: 1, unit_price: product.selling_price, total_line: product.selling_price }],
-        product.selling_price,
-        'x'.repeat(33)
-      )
-    ).rejects.toThrow(/32 characters or fewer/);
+      processLocalSale(STORE_ID, null, 'mpesa', line, product.selling_price, '0712345678')
+    ).rejects.toThrow(/10-letter\/number code/);
+    await expect(
+      processLocalSale(STORE_ID, null, 'mpesa', line, product.selling_price, 'ABC123')
+    ).rejects.toThrow(/10-letter\/number code/);
+  });
+
+  it('rejects reusing an M-Pesa confirmation code on a second sale', async () => {
+    const product = (await db.localProducts.toArray())[0];
+    const line = [{ product_id: product.id, product_name: product.name, quantity: 1, unit_price: product.selling_price, total_line: product.selling_price }];
+    const first = await processLocalSale(STORE_ID, null, 'mpesa', line, product.selling_price, 'QGH7X2M9NP');
+    await expect(
+      processLocalSale(STORE_ID, null, 'mpesa', line, product.selling_price, 'qgh7x2m9np')
+    ).rejects.toThrow(/already been used/i);
+    // The failed attempt changed nothing: still one sale and stock only decremented once.
+    expect(await db.localSales.count()).toBe(1);
+    expect((await db.localSales.get(first))!.mpesa_reference).toBe('QGH7X2M9NP');
   });
 });
 

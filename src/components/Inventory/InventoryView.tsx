@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Package, AlertTriangle, Edit, Search, Plus, Database, ChevronDown } from 'lucide-react';
+import { AlertTriangle, Edit, Search, Plus, ChevronDown } from 'lucide-react';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible';
 import { Input } from '@/components/ui/input';
@@ -14,7 +14,7 @@ import { formatCurrency, kesToCents, centsToKes } from '@/lib/utils';
 import { toast } from '@/hooks/use-toast';
 import { Product } from '@/types';
 import { CategorySelector } from './CategorySelector';
-import { parsedProducts } from '@/data/catalog.js';
+import { newId } from '@/lib/ids';
 
 export const InventoryView = () => {
   const { products, updateStock, addProduct, updateProduct } = useStore();
@@ -24,7 +24,6 @@ export const InventoryView = () => {
   const [editingProduct, setEditingProduct] = useState<Product | null>(null);
   
   const [isAddDialogOpen, setIsAddDialogOpen] = useState(false);
-  const [isPopulating, setIsPopulating] = useState(false);
   const [isLowStockOpen, setIsLowStockOpen] = useState(true);
 
   const categories = [...new Set(products.map(p => p.category).filter(cat => cat && cat.trim() !== ''))];
@@ -42,6 +41,11 @@ export const InventoryView = () => {
     if (!editingProduct) return;
     
     try {
+      // Stock is derived via adjustment events (ADR-002 §3.1): a stock change
+      // becomes a stocktake adjustment, not a profile write.
+      if (Number(productData.stock_quantity) !== Number(editingProduct.stock_quantity)) {
+        await updateStock(editingProduct.id, Number(productData.stock_quantity));
+      }
       await updateProduct(productData);
       setEditingProduct(null);
       
@@ -62,7 +66,7 @@ export const InventoryView = () => {
     try {
       const newProduct: Product = {
         ...productData,
-        id: crypto.randomUUID(),
+        id: newId(),
         created_at: new Date().toISOString(),
         updated_at: new Date().toISOString()
       };
@@ -76,76 +80,15 @@ export const InventoryView = () => {
 
       setIsAddDialogOpen(false);
     } catch (error) {
+      console.error('Failed to add product:', error);
       toast({
         title: "Error",
-        description: "Failed to add product",
+        description: error instanceof Error ? error.message : "Failed to add product",
         variant: "destructive"
       });
     }
   };
 
-  const handlePopulateProducts = async () => {
-    if (isPopulating) return;
-
-    setIsPopulating(true);
-    try {
-      const { currentStoreId } = useStore.getState();
-      if (!currentStoreId) {
-        toast({
-          title: "Error",
-          description: "No store assigned to user",
-          variant: "destructive"
-        });
-        return;
-      }
-
-      toast({
-        title: "Starting Population",
-        description: `Populating ${parsedProducts.length} products...`
-      });
-
-      const { bulkImportProducts } = await import('@/lib/db');
-      const existingBarcodes = new Set(useStore.getState().products.map(p => p.barcode).filter(Boolean));
-      const fresh = parsedProducts.filter((p: { barcode: string }) => !p.barcode || !existingBarcodes.has(p.barcode));
-      const now = new Date().toISOString();
-      const toAdd = fresh.map((p: { name: string; category: string; unit: string; selling_price: number; cost_price: number; stock_quantity: number; reorder_level: number; barcode: string }) => ({
-        id: crypto.randomUUID(),
-        name: p.name,
-        category: p.category,
-        unit: p.unit,
-        selling_price: kesToCents(Number(p.selling_price) || 0),
-        cost_price: kesToCents(Number(p.cost_price) || 0),
-        stock_quantity: Number(p.stock_quantity) || 0,
-        reorder_level: Number(p.reorder_level) || 0,
-        barcode: p.barcode,
-        store_id: currentStoreId,
-        created_at: now,
-        updated_at: now
-      }));
-      // Envelope-stamped per row (ADR-002 §2): imports become synced rows.
-      if (toAdd.length > 0) await bulkImportProducts(toAdd as Product[]);
-
-      toast({
-        title: "Population Complete",
-        description: `Successfully added ${toAdd.length} products. ${parsedProducts.length - toAdd.length} already existed.`
-      });
-
-      // Refresh the data
-      await useStore.getState().loadData();
-
-    } catch (error) {
-      console.error('Population error:', error);
-      toast({
-        title: "Error",
-        description: "Failed to populate products",
-        variant: "destructive"
-      });
-    } finally {
-      setIsPopulating(false);
-    }
-  };
-
-  
 
   return (
     <div className="p-6 space-y-6">

@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach } from 'vitest';
-import { db, seedLocal, processLocalSale, createLocalReturn, updateLocalReturnStatus, getLocalReturns, addAudit, getAudit, voidLocalSale } from '@/lib/db';
+import { db, seedLocal, processLocalSale, createLocalReturn, updateLocalReturnStatus, getLocalReturns, addAudit, getAudit, voidLocalSale, nextReceiptNumber, RECEIPT_BASE_KEY, RECEIPT_SEQ_KEY } from '@/lib/db';
 import { STORE_ID } from '@/lib/backend';
+import { seedTestFixtures } from '@/test/fixtures';
 
 // created_at has millisecond precision; two inserts in the same ms make
 // orderBy('created_at') order ambiguous. Ordering-sensitive tests sleep a
@@ -19,19 +20,27 @@ async function clearAll() {
 
 beforeEach(async () => {
   await clearAll();
-  await seedLocal();
+  await seedTestFixtures();
 });
 
-describe('seedLocal', () => {
-  it('seeds products and customers once', async () => {
-    expect(await db.localProducts.count()).toBeGreaterThan(0);
-    expect(await db.localCustomers.count()).toBeGreaterThan(0);
-    const products = await db.localProducts.toArray();
-    expect(products.every(p => p.store_id === STORE_ID)).toBe(true);
+describe('seedLocal (production blank start)', () => {
+  it('creates only the local walk-in placeholder and never demo products', async () => {
+    await db.transaction('rw', [db.localProducts, db.localCustomers, db.localOutbox], async () => {
+      await db.localProducts.clear();
+      await db.localCustomers.clear();
+      await db.localOutbox.clear();
+    });
 
-    // Second call does not duplicate
     await seedLocal();
-    expect(await db.localProducts.count()).toBe(products.length);
+    await seedLocal(); // idempotent
+
+    expect(await db.localProducts.count()).toBe(0);
+    const customers = await db.localCustomers.toArray();
+    expect(customers).toHaveLength(1);
+    expect(customers[0]).toMatchObject({ id: 'walk-in', name: 'Walk-in Customer', credit_limit: 0, outstanding_balance: 0 });
+    // Local-only: never stamped, never queued for sync.
+    expect(customers[0].device_seq).toBeUndefined();
+    expect(await db.localOutbox.count()).toBe(0);
   });
 });
 
@@ -438,5 +447,33 @@ describe('1.4 invariants: credit boundary, terminal states, net restock, audit',
     expect(entry!.user_id).toBe('user-123');
     expect(entry!.table_name).toBe('sales');
     expect(entry!.new_values).toMatchObject({ total: 200, method: 'cash', items: 1 });
+  });
+});
+
+describe('store-wide receipt numbering', () => {
+  it('offsets receipts by the server-allocated device block', async () => {
+    // device_no 3 → numbers 3,000,001, 3,000,002 … So two tills can never
+    // print the same receipt number even though both number offline.
+    await db.localMeta.put({ key: RECEIPT_BASE_KEY, value: 3_000_000 });
+    try {
+      const before = (await db.localMeta.get(RECEIPT_SEQ_KEY))?.value ?? 0;
+      expect(await nextReceiptNumber()).toBe(3_000_000 + before + 1);
+
+      const product = (await db.localProducts.toArray())[0];
+      const saleId = await processLocalSale(
+        STORE_ID, null, 'cash',
+        [{ product_id: product.id, product_name: product.name, quantity: 1, unit_price: 100, total_line: 100 }],
+        100
+      );
+      const sale = await db.localSales.get(saleId);
+      expect(sale!.receipt_number).toBe(3_000_000 + before + 2);
+      expect(sale!.receipt_number).toBeGreaterThan(3_000_000);
+    } finally {
+      await db.localMeta.delete(RECEIPT_BASE_KEY);
+    }
+
+    // No block (never contacted the server) → legacy per-device counter.
+    const seq = (await db.localMeta.get(RECEIPT_SEQ_KEY))!.value;
+    expect(await nextReceiptNumber()).toBe(seq + 1);
   });
 });

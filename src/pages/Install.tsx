@@ -25,7 +25,7 @@ const Install = () => {
     // Listen for beforeinstallprompt event
     const handler = (e: Event) => {
       e.preventDefault();
-      setDeferredPrompt(e);
+      setDeferredPrompt(e as InstallPromptEvent);
       setIsInstallable(true);
     };
 

@@ -1,6 +1,9 @@
 import Dexie, { Table } from 'dexie';
-import { Product, Customer, Sale, CreditPayment, StockAdjustment } from '@/types';
+import { Product, Customer, Sale, CreditPayment, StockAdjustment, PurchaseOrder, Shift } from '@/types';
 import { STORE_ID } from '@/lib/backend';
+import { newId } from '@/lib/ids';
+import { getSession, requireRole, requireSignedIn } from '@/lib/auth';
+import { validateMpesaReference } from '@/lib/mpesa';
 
 /** Rows in transit between IndexedDB and the sync wire; the server validates the column set. */
 type SyncRow = Record<string, unknown>;
@@ -58,7 +61,16 @@ export interface LocalOutboxEntry {
   children?: { table: string; records: Record<string, unknown>[] };
 }
 
+/** Local UI placeholder for anonymous cash sales; never synced or stamped. */
+export const WALK_IN_CUSTOMER_ID = 'walk-in';
+
 export const RECEIPT_SEQ_KEY = 'receipt_seq';
+/**
+ * First receipt number owned by THIS till (device_no × 1,000,000, learned from
+ * the sync server). Stores 0 until the till has contacted the server, in
+ * which case numbering falls back to the bare per-device counter.
+ */
+export const RECEIPT_BASE_KEY = 'receipt_base';
 /** Monotonic per-device counter for ALL synced tables (ADR-002 §2). */
 export const DEVICE_SEQ_KEY = 'device_seq';
 /** Highest device_seq this device knows the server accepted (outgoing watermark). */
@@ -74,6 +86,8 @@ class OfflineDatabase extends Dexie {
   localAudit!: Table<LocalAuditEntry, string>;
   localPayments!: Table<CreditPayment, string>;
   localAdjustments!: Table<StockAdjustment, string>;
+  localPurchaseOrders!: Table<PurchaseOrder, string>;
+  localShifts!: Table<Shift, string>;
   localOutbox!: Table<LocalOutboxEntry, number>;
   localMeta!: Table<LocalMetaEntry, string>;
 
@@ -128,7 +142,7 @@ class OfflineDatabase extends Dexie {
           await tx.table('localSales').put({
             ...s,
             total_amount: toCents(s.total_amount),
-            items: s.items.map(i => ({ ...i, unit_price: toCents(i.unit_price), total_line: toCents(i.total_line) }))
+            items: (s.items ?? []).map((i: Record<string, unknown>) => ({ ...i, unit_price: toCents(i.unit_price), total_line: toCents(i.total_line) }))
           });
         }
         const returns = await tx.table('localReturns').toArray();
@@ -149,12 +163,12 @@ class OfflineDatabase extends Dexie {
       })
       .upgrade(async tx => {
         const t = (name: string) => tx.table(name);
-        const collect = async (name: string): Promise<SyncRow[]> => await t(name).toArray();
-        const products = await collect('localProducts');
-        const customers = await collect('localCustomers');
-        const sales = await collect('localSales');
-        const returns = await collect('localReturns');
-        const audit = await collect('localAudit');
+        const collect = async <T,>(name: string): Promise<T[]> => (await t(name).toArray()) as T[];
+        const products = await collect<Product>('localProducts');
+        const customers = await collect<Customer>('localCustomers');
+        const sales = await collect<Sale>('localSales');
+        const returns = await collect<LocalReturn>('localReturns');
+        const audit = await collect<LocalAuditEntry>('localAudit');
 
         // ---- reconcile derived fields from the legacy event corpus ----
         const soldQty = new Map<string, number>();
@@ -183,9 +197,12 @@ class OfflineDatabase extends Dexie {
           // Legacy rows have no updated_at; LWW tie-break needs one.
           await t('localCustomers').put({ ...c, updated_at: c.updated_at ?? c.created_at });
         }
-        const customersNow = await t('localCustomers').toArray();
-        const legacyDerived = customerBalancesFromEvents(customersNow as Customer[], sales as Sale[], returns.map(r => ({ ...r, status: r.status })));
-        for (const c of customersNow as Customer[]) {
+        const customersNow = await t('localCustomers').toArray() as Customer[];
+        // The walk-in pseudo-customer is a local-only UI placeholder; it must
+        // never enter the wire/log path (server FK columns are UUIDs).
+        const syncableCustomers = customersNow.filter(c => c.id !== WALK_IN_CUSTOMER_ID);
+        const legacyDerived = customerBalancesFromEvents(syncableCustomers, sales, returns.map(r => ({ ...r, status: r.status })));
+        for (const c of syncableCustomers) {
           const derived = legacyDerived.get(c.id) ?? 0;
           const diff = c.outstanding_balance - derived;
           if (diff !== 0) {
@@ -194,7 +211,7 @@ class OfflineDatabase extends Dexie {
             // by any sale, so they become 'opening' ledger rows — negative
             // amount = "customer took on this debt outside a sale".
             const payment: SyncRow = stamp({
-              id: crypto.randomUUID(),
+              id: newId(),
               customer_id: c.id,
               amount: -diff,
               method: 'opening',
@@ -212,21 +229,21 @@ class OfflineDatabase extends Dexie {
         }
 
         // ---- deterministic envelope backfill over all pre-v7 rows ----
-        const bodyTables: { table: string; rows: SyncRow[]; main: string }[] = [
+        const bodyTables: { table: string; rows: object[]; main: string }[] = [
           { table: 'products', rows: await collect('localProducts'), main: 'localProducts' },
-          { table: 'customers', rows: customersNow, main: 'localCustomers' },
+          { table: 'customers', rows: syncableCustomers, main: 'localCustomers' },
           { table: 'sales', rows: sales, main: 'localSales' },
           { table: 'returns', rows: returns, main: 'localReturns' },
           { table: 'audit_events', rows: audit, main: 'localAudit' },
         ];
         const todo = bodyTables
-          .flatMap(entry => entry.rows.map(row => ({ table: entry.table, row, main: entry.main })))
+          .flatMap(entry => entry.rows.map(row => ({ table: entry.table, row: row as unknown as SyncRow, main: entry.main })))
           .filter(entry => entry.row.device_seq === undefined || entry.row.device_id === undefined);
         todo.sort((a, b) => {
           const ka = String(a.row.created_at ?? a.row.timestamp ?? '');
           const kb = String(b.row.created_at ?? b.row.timestamp ?? '');
           if (ka !== kb) return ka < kb ? -1 : 1;
-          return a.row.id < b.row.id ? -1 : a.row.id > b.row.id ? 1 : 0;
+          return String(a.row.id ?? '') < String(b.row.id ?? '') ? -1 : String(a.row.id ?? '') > String(b.row.id ?? '') ? 1 : 0;
         });
         for (const entry of todo) {
           const stamped = stamp(entry.row);
@@ -241,6 +258,22 @@ class OfflineDatabase extends Dexie {
           await t('localMeta').put({ key: SYNC_PULL_SEQ_KEY, value: 0 });
         }
       });
+    // v8: index the M-Pesa confirmation code so a sale can never reuse a code
+    // already recorded in the ledger (duplicate payment claim guard).
+    this.version(8).stores({
+      localSales: 'id, store_id, timestamp, mpesa_reference'
+    });
+    // v9: purchase orders / goods-in. Tracks supplier deliveries and converts
+    // received stock into StockAdjustment events (+delta, reason 'receipt')
+    // so derived stock = opening − sales + returns ± adjustments stays exact.
+    this.version(9).stores({
+      localPurchaseOrders: 'id, supplier_name, status, created_at'
+    });
+    // v10: shift open/close and Z-report. Tracks cash drawer reconciliation
+    // per till per cashier per session.
+    this.version(10).stores({
+      localShifts: 'id, user_id, status, opened_at'
+    });
   }
 }
 
@@ -265,7 +298,7 @@ export function getDeviceId(): string {
   }
   if (!id) {
     id = (typeof crypto !== 'undefined' && 'randomUUID' in crypto)
-      ? crypto.randomUUID()
+      ? newId()
       : `wk-${Date.now()}-${Math.random().toString(36).slice(2)}`;
     try {
       localStorage.setItem(DEVICE_STORAGE_KEY, id);
@@ -326,8 +359,11 @@ export async function stampEnvelope<T extends object>(row: T): Promise<T & { dev
 
 // ---------- wire representation (server column set; freeze at write time) ----------
 
-export function toWireRecord(table: string, row: SyncRow | null): Record<string, unknown> | null {
-  if (!row) return null;
+export function toWireRecord(table: string, input: object | null): Record<string, unknown> | null {
+  if (!input) return null;
+  // Typed rows (Product, Sale, …) are read column-wise here on purpose: the
+  // wire shape is dynamic and per-table, and the switch below is the contract.
+  const row = input as unknown as SyncRow;
   switch (table) {
     case 'products':
       return {
@@ -340,6 +376,8 @@ export function toWireRecord(table: string, row: SyncRow | null): Record<string,
         reorder_level: row.reorder_level, barcode: row.barcode ?? null,
       };
     case 'customers':
+      // Local-only placeholder; it must never be sent on the wire.
+      if (row.id === WALK_IN_CUSTOMER_ID) return null;
       return {
         id: row.id, device_seq: row.device_seq,
         created_at: row.created_at, updated_at: row.updated_at ?? row.created_at,
@@ -353,7 +391,10 @@ export function toWireRecord(table: string, row: SyncRow | null): Record<string,
         id: row.id, device_seq: row.device_seq,
         created_at: row.timestamp, updated_at: row.updated_at ?? row.timestamp,
         deleted_at: row.deleted_at ?? null,
-        customer_id: row.customer_id ?? null, total_amount: row.total_amount,
+        // The wire contract: sales.customer_id is uuid|null and null means
+        // walk-in (server schema). A legacy stored 'walk-in' sentinel is
+        // normalised here so it can never be emitted as a non-uuid FK.
+        customer_id: row.customer_id === 'walk-in' ? null : (row.customer_id ?? null), total_amount: row.total_amount,
         payment_method: row.payment_method, mpesa_reference: row.mpesa_reference ?? null,
         receipt_number: row.receipt_number ?? 0, status: row.status,
         timestamp: row.timestamp, store_id: row.store_id ?? STORE_ID,
@@ -400,6 +441,27 @@ export function toWireRecord(table: string, row: SyncRow | null): Record<string,
         record_id: row.record_id ?? null,
         old_values: row.old_values ?? null, new_values: row.new_values ?? null,
       };
+    case 'purchase_orders':
+      return {
+        id: row.id, device_seq: row.device_seq,
+        created_at: row.created_at, updated_at: row.updated_at ?? row.created_at,
+        deleted_at: row.deleted_at ?? null,
+        supplier_name: row.supplier_name, status: row.status, total_amount: row.total_amount,
+        received_at: row.received_at ?? null,
+      };
+    case 'shifts':
+      return {
+        id: row.id, device_seq: row.device_seq,
+        created_at: row.created_at, updated_at: row.updated_at ?? row.created_at,
+        deleted_at: row.deleted_at ?? null,
+        user_id: row.user_id, user_name: row.user_name, opened_at: row.opened_at,
+        closed_at: row.closed_at ?? null, opening_float: row.opening_float,
+        closing_cash: row.closing_cash, expected_cash: row.expected_cash,
+        variance: row.variance, total_sales: row.total_sales,
+        total_cash_sales: row.total_cash_sales, total_mpesa_sales: row.total_mpesa_sales,
+        total_credit_sales: row.total_credit_sales, total_refunds: row.total_refunds,
+        transaction_count: row.transaction_count, status: row.status, notes: row.notes ?? '',
+      };
     default:
       return null;
   }
@@ -409,7 +471,7 @@ export function wireSaleItems(sale: Sale): Record<string, unknown>[] {
   return (sale.items ?? []).map((item, i) => toWireRecord('sale_items', { ...item, item_seq: item.item_seq ?? i + 1 })!);
 }
 
-export function outboxEntry(row: SyncRow & { device_seq?: number }, table: string): LocalOutboxEntry | null {
+export function outboxEntry(row: object & { device_seq?: number }, table: string): LocalOutboxEntry | null {
   const record = toWireRecord(table, row);
   if (!record) return null;
   const entry: LocalOutboxEntry = { seq: row.device_seq ?? 0, table, record };
@@ -421,7 +483,7 @@ export function outboxEntry(row: SyncRow & { device_seq?: number }, table: strin
 }
 
 /** Append the frozen wire version of a stamped row to the push outbox. */
-async function enqueueOutbox(row: SyncRow & { device_seq?: number }, table: string): Promise<void> {
+async function enqueueOutbox(row: object & { device_seq?: number }, table: string): Promise<void> {
   const entry = outboxEntry(row, table);
   if (entry) await db.localOutbox.put(entry);
 }
@@ -456,15 +518,25 @@ export type SyncedCreateTable = 'products' | 'customers';
  *  table (ambient-aware so it can run inside a caller transaction), and
  *  queues its wire version. Set `opening_stock` explicitly for products;
  *  otherwise the stock quantity doubles as the opening. */
-export async function createSyncedRecord(table: SyncedCreateTable, row: SyncRow): Promise<SyncRow> {
+export async function createSyncedRecord<T extends object>(table: SyncedCreateTable, row: T): Promise<T> {
+  if (table === 'products' || table === 'customers') requireRole('admin');
+  else requireSignedIn();
   const tables = table === 'products'
     ? [db.localProducts, db.localMeta, db.localOutbox]
     : [db.localCustomers, db.localMeta, db.localOutbox];
-  const prepared: SyncRow = { ...row };
-  if (table === 'products') {
-    if (prepared.opening_stock === undefined) prepared.opening_stock = prepared.stock_quantity ?? 0;
+  const prepared: T = { ...row };
+  const columns = prepared as unknown as SyncRow;
+  if (table === 'customers' && columns.id === WALK_IN_CUSTOMER_ID) {
+    // Walk-in is local-only: store it, never stamp it, never queue it.
+    if (columns.updated_at === undefined) columns.updated_at = nowIso();
+    await db.localCustomers.put(prepared as never);
+    notifyMutation();
+    return prepared;
   }
-  if (table === 'customers' && prepared.updated_at === undefined) prepared.updated_at = nowIso();
+  if (table === 'products') {
+    if (columns.opening_stock === undefined) columns.opening_stock = columns.stock_quantity ?? 0;
+  }
+  if (table === 'customers' && columns.updated_at === undefined) columns.updated_at = nowIso();
   await runAmbient(tables as never, async () => {
     const stamped = await stampEnvelope(prepared);
     await (table === 'products' ? db.localProducts : db.localCustomers).put(stamped as never);
@@ -481,11 +553,13 @@ export type SyncedUpdateTable = 'products' | 'customers';
  *  write path for profile fields — a bare `db.localProducts.update` would
  *  mutate content without moving the counter and the server's upsert guard
  *  would then silently keep the stale version fleet-wide. */
-export async function updateSyncedRecord(
+export async function updateSyncedRecord<T extends object = SyncRow>(
   table: SyncedUpdateTable,
   id: string,
   patch: Record<string, unknown>,
-): Promise<SyncRow | null> {
+): Promise<T | null> {
+  if (table === 'products') requireRole('admin');
+  else requireSignedIn();
   const main = table === 'products' ? db.localProducts : db.localCustomers;
   const tables = table === 'products'
     ? [db.localProducts, db.localMeta, db.localOutbox]
@@ -493,11 +567,15 @@ export async function updateSyncedRecord(
   const result = await runAmbient(tables as never, async () => {
     const current = await main.get(id);
     if (!current) return null;
-    const next = { ...(current as Record<string, unknown>), ...patch, updated_at: nowIso() };
+    const next = { ...current, ...patch, updated_at: nowIso() };
+    if (table === 'customers' && id === WALK_IN_CUSTOMER_ID) {
+      await db.localCustomers.put(next as never);
+      return next as unknown as T;
+    }
     const stamped = await stampEnvelope(next);
     await main.put(stamped as never);
     await enqueueOutbox(stamped, table);
-    return stamped;
+    return stamped as unknown as T;
   });
   if (result) notifyMutation();
   return result;
@@ -510,6 +588,7 @@ export async function tombstoneSyncedRecord(
   id: string,
   note?: string,
 ): Promise<SyncRow | null> {
+  requireRole('admin');
   const updated = await updateSyncedRecord(table, id, { deleted_at: nowIso() });
   if (updated) {
     await runAmbient([db.localAudit, db.localMeta, db.localOutbox] as never, async () => {
@@ -521,6 +600,7 @@ export async function tombstoneSyncedRecord(
 
 /** Bulk-insert new products (CSV import), each with its own envelope. */
 export async function bulkImportProducts(rows: Product[]): Promise<number> {
+  requireRole('admin');
   return db.transaction('rw', [db.localProducts, db.localMeta, db.localOutbox], async () => {
     let added = 0;
     for (const row of rows) {
@@ -573,6 +653,9 @@ function customerBalancesFromEvents(
   const creditReturns = new Map<string, number>();
   for (const r of returns) {
     if (r.status !== 'completed') continue;
+    // Only refund/credit returns reverse a credit debt. An 'exchange' returns
+    // goods but hands a replacement, so it must not wipe the customer's balance.
+    if (r.return_type !== 'refund' && r.return_type !== 'credit') continue;
     const parent = creditBySale.get(r.sale_id);
     if (parent && parent.status === 'completed' && parent.customer_id) {
       creditReturns.set(parent.customer_id, (creditReturns.get(parent.customer_id) ?? 0) + r.refund_amount);
@@ -620,9 +703,10 @@ export async function recomputeDerivedState(): Promise<RecomputeResult> {
     for (const s of sales) for (const item of s.items ?? []) {
       soldQty.set(item.product_id, (soldQty.get(item.product_id) ?? 0) + item.quantity);
     }
+    const returnedQty = new Map<string, number>();
     for (const r of returns) {
       if (r.status === 'completed') {
-        soldQty.set(r.product_id, Math.max(0, (soldQty.get(r.product_id) ?? 0) - r.quantity));
+        returnedQty.set(r.product_id, (returnedQty.get(r.product_id) ?? 0) + r.quantity);
       }
     }
     const adjustedQty = new Map<string, number>();
@@ -636,7 +720,7 @@ export async function recomputeDerivedState(): Promise<RecomputeResult> {
       const stock = computeProductStock({
         opening_stock: p.opening_stock ?? p.stock_quantity,
         sold: soldQty.get(p.id) ?? 0,
-        returned: 0, // returns folded into sold reductions above
+        returned: returnedQty.get(p.id) ?? 0,
         adjusted: adjustedQty.get(p.id) ?? 0,
       });
       if (stock !== p.stock_quantity) changedProducts += 1;
@@ -667,6 +751,9 @@ export async function createCreditPayment(input: {
   method?: 'cash' | 'mpesa';
   note?: string;
 }): Promise<CreditPayment> {
+  // Recording a customer payment moves debt and is an admin-controlled action:
+  // cashiers must not wipe balances with unverified cash/mpesa entries.
+  requireRole('admin');
   if (!Number.isSafeInteger(input.amount) || input.amount <= 0) {
     throw new Error('Payment amount must be a positive integer of cents');
   }
@@ -675,7 +762,7 @@ export async function createCreditPayment(input: {
     if (!customer) throw new Error('Customer not found');
 
     const payment: CreditPayment = {
-      id: crypto.randomUUID(),
+      id: newId(),
       customer_id: input.customer_id,
       amount: input.amount,
       method: input.method ?? 'cash',
@@ -706,12 +793,13 @@ export async function createCreditPayment(input: {
  * the customer starts with; the stored row's balance field is untouched.
  */
 export async function createOpeningBalanceEvent(customerId: string, balanceDelta: number): Promise<CreditPayment | null> {
+  requireRole('admin');
   if (!Number.isSafeInteger(balanceDelta) || balanceDelta === 0) return null;
   return runAmbient([db.localPayments, db.localCustomers, db.localMeta, db.localAudit, db.localOutbox] as never, async () => {
     const customer = await db.localCustomers.get(customerId);
     if (!customer) throw new Error('Customer not found');
     const payment: CreditPayment = {
-      id: crypto.randomUUID(),
+      id: newId(),
       customer_id: customerId,
       amount: -balanceDelta,
       method: 'opening',
@@ -732,6 +820,7 @@ export async function createStockAdjustment(input: {
   reason?: StockAdjustment['reason'];
   note?: string;
 }): Promise<StockAdjustment> {
+  requireRole('admin');
   if (!Number.isSafeInteger(input.delta) || input.delta === 0) {
     throw new Error('Adjustment delta must be a non-zero integer');
   }
@@ -740,7 +829,7 @@ export async function createStockAdjustment(input: {
     if (!product) throw new Error('Product not found');
 
     const adjustment: StockAdjustment = {
-      id: crypto.randomUUID(),
+      id: newId(),
       product_id: input.product_id,
       delta: input.delta,
       reason: input.reason ?? 'other',
@@ -764,31 +853,305 @@ export async function createStockAdjustment(input: {
 }
 
 // ======================================================================
+// Purchase orders / goods-in (stock receiving)
+// ======================================================================
+
+/** Create a purchase order (admin only). Items are ordered; stock moves only
+ *  when receivePurchaseOrder() is called. */
+export async function createPurchaseOrder(input: {
+  supplier_name: string;
+  items: { product_id: string; product_name: string; quantity: number; cost_price: number }[];
+}): Promise<PurchaseOrder> {
+  requireRole('admin');
+  if (!input.items || input.items.length === 0) throw new Error('Purchase order needs at least one item');
+  for (const it of input.items) {
+    if (!Number.isSafeInteger(it.quantity) || it.quantity < 1) throw new Error('Invalid quantity');
+    if (!Number.isSafeInteger(it.cost_price) || it.cost_price < 0) throw new Error('Invalid cost price');
+  }
+  return db.transaction('rw', [db.localPurchaseOrders, db.localMeta, db.localAudit, db.localOutbox], async () => {
+    const po: PurchaseOrder = {
+      id: newId(),
+      supplier_name: input.supplier_name.trim(),
+      items: input.items.map(it => ({
+        id: newId(),
+        product_id: it.product_id,
+        product_name: it.product_name,
+        quantity: it.quantity,
+        cost_price: it.cost_price,
+        total_line: it.quantity * it.cost_price,
+        received_quantity: 0,
+        received_at: null,
+      })),
+      status: 'pending',
+      total_amount: input.items.reduce((s, it) => s + it.quantity * it.cost_price, 0),
+      created_at: nowIso(),
+      received_at: null,
+    };
+    const stamped = await stampEnvelope(po);
+    await db.localPurchaseOrders.put(stamped);
+    await enqueueOutbox(stamped, 'purchase_orders');
+    await addAudit('create_purchase_order', 'purchase_orders', stamped.id, {
+      supplier_name: stamped.supplier_name,
+      items: stamped.items.length,
+      total_amount: stamped.total_amount,
+    });
+    notifyMutation();
+    return stamped;
+  });
+}
+
+/** Receive goods against a purchase order (admin only). For each received
+ *  item: creates a StockAdjustment (+delta, reason 'receipt'), updates the
+ *  product's cost_price and stock_quantity atomically, and marks the PO line
+ *  as received. When all lines are received, the PO status flips to 'received'. */
+export async function receivePurchaseOrder(input: {
+  purchase_order_id: string;
+  received: { item_id: string; received_quantity: number }[];
+}): Promise<PurchaseOrder> {
+  requireRole('admin');
+  return db.transaction(
+    'rw',
+    [db.localPurchaseOrders, db.localAdjustments, db.localProducts, db.localMeta, db.localAudit, db.localOutbox],
+    async () => {
+      const po = await db.localPurchaseOrders.get(input.purchase_order_id);
+      if (!po) throw new Error('Purchase order not found');
+      if (po.status === 'received') throw new Error('Purchase order already received');
+      if (po.status === 'cancelled') throw new Error('Purchase order is cancelled');
+
+      const now = nowIso();
+      const itemsById = new Map(po.items.map(it => [it.id, it]));
+      let allReceived = true;
+
+      for (const rec of input.received) {
+        if (!Number.isSafeInteger(rec.received_quantity) || rec.received_quantity < 1) {
+          throw new Error('Invalid received quantity');
+        }
+        const item = itemsById.get(rec.item_id);
+        if (!item) throw new Error('Purchase order item not found');
+        if (item.received_quantity >= item.quantity) {
+          throw new Error(`Item ${item.product_name} already fully received`);
+        }
+        const newlyReceived = Math.min(rec.received_quantity, item.quantity - item.received_quantity);
+        const product = await db.localProducts.get(item.product_id);
+        if (!product) throw new Error(`Product ${item.product_name} not found`);
+
+        // Stock adjustment event (+delta, reason 'receipt').
+        const adjustment: StockAdjustment = {
+          id: newId(),
+          product_id: item.product_id,
+          delta: newlyReceived,
+          reason: 'receipt',
+          note: `Goods received against PO ${po.id}`,
+          created_at: now,
+          updated_at: now,
+        };
+        const stampedAdj = await stampEnvelope(adjustment);
+        await db.localAdjustments.put(stampedAdj);
+        await enqueueOutbox(stampedAdj, 'adjustments');
+
+        // Update product: stock + cost price.
+        await db.localProducts.put({
+          ...product,
+          stock_quantity: product.stock_quantity + newlyReceived,
+          cost_price: item.cost_price, // adopt supplier's cost price
+          updated_at: now,
+        });
+
+        // Update PO line.
+        const receivedQty = item.received_quantity + newlyReceived;
+        const updatedItem = {
+          ...item,
+          received_quantity: receivedQty,
+          received_at: receivedQty >= item.quantity ? now : item.received_at,
+        };
+        const idx = po.items.findIndex(i => i.id === rec.item_id);
+        po.items[idx] = updatedItem;
+        if (receivedQty < item.quantity) allReceived = false;
+      }
+
+      po.status = allReceived ? 'received' : po.status;
+      po.received_at = allReceived ? now : po.received_at;
+      const stampedPo = await stampEnvelope(po);
+      await db.localPurchaseOrders.put(stampedPo);
+      await enqueueOutbox(stampedPo, 'purchase_orders');
+
+      await addAudit('receive_purchase_order', 'purchase_orders', stampedPo.id, {
+        supplier_name: stampedPo.supplier_name,
+        status: stampedPo.status,
+        received_lines: input.received.length,
+      });
+      notifyMutation();
+      return stampedPo;
+    }
+  );
+}
+
+export async function cancelPurchaseOrder(purchaseOrderId: string): Promise<void> {
+  requireRole('admin');
+  return db.transaction('rw', [db.localPurchaseOrders, db.localMeta, db.localAudit, db.localOutbox], async () => {
+    const po = await db.localPurchaseOrders.get(purchaseOrderId);
+    if (!po) throw new Error('Purchase order not found');
+    if (po.status !== 'pending') throw new Error('Only pending purchase orders can be cancelled');
+    po.status = 'cancelled';
+    const stamped = await stampEnvelope(po);
+    await db.localPurchaseOrders.put(stamped);
+    await enqueueOutbox(stamped, 'purchase_orders');
+    await addAudit('cancel_purchase_order', 'purchase_orders', stamped.id, {
+      supplier_name: stamped.supplier_name,
+    });
+    notifyMutation();
+  });
+}
+
+// ======================================================================
+// Shifts / Z-report / cash drawer reconciliation
+// ======================================================================
+
+/** Open a new shift (cashier or admin). Requires no other open shift. */
+export async function openShift(input: {
+  opening_float: number;
+  user_id?: string;
+  user_name?: string;
+}): Promise<Shift> {
+  requireSignedIn();
+  const session = getSession();
+  const userId = input.user_id ?? session?.id ?? '';
+  const userName = input.user_name ?? session?.full_name ?? 'Unknown';
+  if (!Number.isSafeInteger(input.opening_float) || input.opening_float < 0) {
+    throw new Error('Opening float must be a non-negative integer (cents)');
+  }
+  // Ensure no other open shift
+  const openShifts = await db.localShifts.where('status').equals('open').toArray();
+  if (openShifts.length > 0) {
+    throw new Error('A shift is already open. Close it before opening a new one.');
+  }
+  return db.transaction('rw', [db.localShifts, db.localMeta, db.localAudit, db.localOutbox], async () => {
+    const shift: Shift = {
+      id: newId(),
+      user_id: userId,
+      user_name: userName,
+      opened_at: nowIso(),
+      closed_at: null,
+      opening_float: input.opening_float,
+      closing_cash: null,
+      expected_cash: input.opening_float,
+      variance: null,
+      total_sales: 0,
+      total_cash_sales: 0,
+      total_mpesa_sales: 0,
+      total_credit_sales: 0,
+      total_refunds: 0,
+      transaction_count: 0,
+      status: 'open',
+      notes: '',
+    };
+    const stamped = await stampEnvelope(shift);
+    await db.localShifts.put(stamped);
+    await enqueueOutbox(stamped, 'shifts');
+    await addAudit('open_shift', 'shifts', stamped.id, {
+      user_id: stamped.user_id,
+      user_name: stamped.user_name,
+      opening_float: stamped.opening_float,
+    });
+    notifyMutation();
+    return stamped;
+  });
+}
+
+/** Close a shift (admin or cashier). Computes expected cash and variance. */
+export async function closeShift(input: {
+  shift_id: string;
+  closing_cash: number;
+  notes?: string;
+}): Promise<Shift> {
+  requireSignedIn();
+  if (!Number.isSafeInteger(input.closing_cash) || input.closing_cash < 0) {
+    throw new Error('Closing cash must be a non-negative integer (cents)');
+  }
+  return db.transaction('rw', [db.localShifts, db.localSales, db.localReturns, db.localMeta, db.localAudit, db.localOutbox], async () => {
+    const shift = await db.localShifts.get(input.shift_id);
+    if (!shift) throw new Error('Shift not found');
+    if (shift.status === 'closed') throw new Error('Shift already closed');
+
+    // Compute totals from sales within this shift's time range
+    const allSales = await db.localSales.toArray();
+    const shiftSales = allSales.filter(s => s.timestamp >= shift.opened_at && (shift.closed_at ? s.timestamp <= shift.closed_at : true));
+    const totalSales = shiftSales.reduce((sum, s) => sum + (s.status === 'voided' ? 0 : s.total_amount), 0);
+    const totalCashSales = shiftSales.reduce((sum, s) => sum + (s.status === 'voided' || s.payment_method !== 'cash' ? 0 : s.total_amount), 0);
+    const totalMpesaSales = shiftSales.reduce((sum, s) => sum + (s.status === 'voided' || s.payment_method !== 'mpesa' ? 0 : s.total_amount), 0);
+    const totalCreditSales = shiftSales.reduce((sum, s) => sum + (s.status === 'voided' || s.payment_method !== 'credit' ? 0 : s.total_amount), 0);
+    const transactionCount = shiftSales.filter(s => s.status !== 'voided').length;
+
+    // Refunds within shift
+    const allReturns = await db.localReturns.toArray();
+    const shiftReturns = allReturns.filter(r => r.created_at >= shift.opened_at && r.status === 'completed' && (shift.closed_at ? r.created_at <= shift.closed_at : true));
+    const totalRefunds = shiftReturns.reduce((sum, r) => sum + r.refund_amount, 0);
+
+    const expectedCash = shift.opening_float + totalCashSales - totalRefunds;
+    const variance = input.closing_cash - expectedCash;
+
+    shift.closed_at = nowIso();
+    shift.closing_cash = input.closing_cash;
+    shift.expected_cash = expectedCash;
+    shift.variance = variance;
+    shift.total_sales = totalSales;
+    shift.total_cash_sales = totalCashSales;
+    shift.total_mpesa_sales = totalMpesaSales;
+    shift.total_credit_sales = totalCreditSales;
+    shift.total_refunds = totalRefunds;
+    shift.transaction_count = transactionCount;
+    shift.status = 'closed';
+    shift.notes = input.notes ?? '';
+
+    const stamped = await stampEnvelope(shift);
+    await db.localShifts.put(stamped);
+    await enqueueOutbox(stamped, 'shifts');
+    await addAudit('close_shift', 'shifts', stamped.id, {
+      user_id: stamped.user_id,
+      closing_cash: stamped.closing_cash,
+      expected_cash: stamped.expected_cash,
+      variance: stamped.variance,
+    });
+    notifyMutation();
+    return stamped;
+  });
+}
+
+/** Get the currently open shift (if any). */
+export async function getActiveShift(): Promise<Shift | null> {
+  const open = await db.localShifts.where('status').equals('open').toArray();
+  return open.length > 0 ? open[0] : null;
+}
+
+/** Get a shift's Z-report summary. */
+export async function getShiftSummary(shiftId: string): Promise<Shift | null> {
+  return db.localShifts.get(shiftId) ?? null;
+}
+
+// ======================================================================
 // Seed
 // ======================================================================
 
-// Seed local tables once from mock data
+// No built-in demo catalogue or customer data. Fresh installs begin empty and
+// must be populated by the real shop operator or an import flow.
+//
+// The one row every shop needs from day one is the local-only walk-in
+// placeholder: POS defaults to it and the credit gate keys off its id. It is
+// never stamped with a sync envelope and never queued for the sync server;
+// walk-in sales sync with customer_id = null (ADR-002). Safe to call on every
+// boot: it is a no-op once the row exists.
 export async function seedLocal(): Promise<void> {
-  const { mockProducts, mockCustomers } = await import('@/data/mockData');
-  const { STORE_ID } = await import('@/lib/backend');
-  const count = await db.localProducts.count();
-  if (count > 0) return;
-  await db.transaction('rw', [db.localProducts, db.localCustomers, db.localSales, db.localReturns, db.localPayments, db.localAdjustments, db.localAudit, db.localOutbox, db.localMeta], async () => {
-    // bulkPut, not bulkAdd: two tabs can open the app at the same moment and
-    // both pass the count check above. Upsert makes concurrent seeding safe.
-    for (const p of mockProducts.map(p => ({ ...p, store_id: STORE_ID }))) {
-      if (await db.localProducts.get(p.id)) continue;
-      await createSyncedRecord('products', p);
-    }
-    for (const c of mockCustomers) {
-      if (await db.localCustomers.get(c.id)) continue;
-      await createSyncedRecord('customers', c);
-      // Seeded debt gets an event so the FIRST recompute reproduces it
-      // (balances derive from events, never from bare writes — §3.3).
-      if (c.outstanding_balance > 0) {
-        await createOpeningBalanceEvent(c.id, c.outstanding_balance);
-      }
-    }
+  const existing = await db.localCustomers.get(WALK_IN_CUSTOMER_ID);
+  if (existing) return;
+  const now = nowIso();
+  await db.localCustomers.put({
+    id: WALK_IN_CUSTOMER_ID,
+    name: 'Walk-in Customer',
+    phone: '',
+    credit_limit: 0,
+    outstanding_balance: 0,
+    created_at: now,
+    updated_at: now,
   });
 }
 
@@ -804,6 +1167,19 @@ export async function nextSeq(key: string): Promise<number> {
   });
 }
 
+/**
+ * Store-wide unique receipt number (ADR-002 §7). Each device owns a block of
+ * 1,000,000 numbers (device_no × 1,000,000) allocated by the sync server at
+ * registration, so till A and till B can never print the same receipt while
+ * both stay fully offline-capable. Before the first contact with the server
+ * there is no block and numbering is the legacy per-device counter.
+ */
+export async function nextReceiptNumber(): Promise<number> {
+  const seq = await nextSeq(RECEIPT_SEQ_KEY);
+  const base = (await db.localMeta.get(RECEIPT_BASE_KEY))?.value ?? 0;
+  return base > 0 ? base + seq : seq;
+}
+
 // Atomic local sale: checks stock + credit, decrements, inserts sale. Throws on validation.
 export async function processLocalSale(
   storeId: string,
@@ -814,6 +1190,7 @@ export async function processLocalSale(
   mpesaReference?: string,
   userId?: string | null
 ): Promise<string> {
+  requireSignedIn();
   return db.transaction('rw', [db.localProducts, db.localCustomers, db.localSales, db.localMeta, db.localAudit, db.localOutbox], async () => {
     if (paymentMethod === 'credit') {
       if (!customerId || customerId === 'walk-in') throw new Error('Credit sales require a registered customer');
@@ -823,10 +1200,16 @@ export async function processLocalSale(
         throw new Error('Sale exceeds customer credit limit');
       }
     }
+    let mpesaRef: string | undefined;
     if (paymentMethod === 'mpesa') {
-      const ref = (mpesaReference ?? '').trim();
-      if (!ref) throw new Error('M-Pesa reference is required for M-Pesa sales');
-      if (ref.length > 32) throw new Error('M-Pesa reference must be 32 characters or fewer');
+      mpesaRef = validateMpesaReference(mpesaReference);
+      // Uniqueness is checked inside the sale transaction against ALL local
+      // sales (including voided ones: the Safaricom payment still existed).
+      const duplicate = await db.localSales.where('mpesa_reference').equals(mpesaRef).first();
+      if (duplicate) {
+        const label = duplicate.receipt_number ? `receipt #${duplicate.receipt_number}` : `sale ${duplicate.id}`;
+        throw new Error(`M-Pesa code ${mpesaRef} has already been used on ${label}`);
+      }
     }
     for (const item of items) {
       const product = await db.localProducts.get(item.product_id);
@@ -843,18 +1226,21 @@ export async function processLocalSale(
       const customer = (await db.localCustomers.get(customerId))!;
       await db.localCustomers.update(customerId, { outstanding_balance: customer.outstanding_balance + totalAmount });
     }
-    const saleId = crypto.randomUUID();
+    const saleId = newId();
     const base: Sale = {
       id: saleId,
-      customer_id: customerId,
+      // 'walk-in' is a local UI placeholder, not a fleet row; the sync
+      // wire (and the server) model walk-in as customer_id null. Store it
+      // canonically so local, wire, and server shapes always agree.
+      customer_id: customerId === 'walk-in' ? null : customerId,
       total_amount: totalAmount,
       payment_method: paymentMethod,
-      ...(paymentMethod === 'mpesa' ? { mpesa_reference: (mpesaReference ?? '').trim() } : {}),
-      receipt_number: await nextSeq(RECEIPT_SEQ_KEY),
+      ...(paymentMethod === 'mpesa' ? { mpesa_reference: mpesaRef } : {}),
+      receipt_number: await nextReceiptNumber(),
       status: 'completed',
       timestamp: new Date().toISOString(),
       store_id: storeId,
-      items: items.map((item, i) => ({ ...item, id: crypto.randomUUID(), sale_id: saleId, item_seq: i + 1 }))
+      items: items.map((item, i) => ({ ...item, id: newId(), sale_id: saleId, item_seq: i + 1 }))
     };
     const sale = await stampEnvelope(base);
     await db.localSales.add(sale);
@@ -876,7 +1262,7 @@ export async function addAudit(
 ): Promise<void> {
   await runAmbient([db.localAudit, db.localMeta, db.localOutbox] as never, async () => {
     const entry: LocalAuditEntry = {
-      id: crypto.randomUUID(),
+      id: newId(),
       user_id: user_id ?? getSessionUserId(),
       action,
       table_name,
@@ -892,12 +1278,7 @@ export async function addAudit(
 }
 
 function getSessionUserId(): string | null {
-  try {
-    const raw = localStorage.getItem('wakulima-session');
-    return raw ? (JSON.parse(raw) as { id: string }).id : null;
-  } catch {
-    return null;
-  }
+  return getSession()?.id ?? null;
 }
 
 export async function getAudit(limit = 500): Promise<LocalAuditEntry[]> {
@@ -918,6 +1299,7 @@ export async function createLocalReturn(input: {
   notes: string;
   status?: string;
 }): Promise<LocalReturn> {
+  requireSignedIn();
   return db.transaction('rw', [db.localReturns, db.localSales, db.localMeta, db.localOutbox], async () => {
     const sale = await db.localSales.get(input.sale_id);
     if (!sale) throw new Error('Sale not found');
@@ -955,7 +1337,7 @@ export async function createLocalReturn(input: {
       refund_amount,
       status: input.status ?? 'pending',
       notes: input.notes,
-      id: crypto.randomUUID(),
+      id: newId(),
       created_at: new Date().toISOString()
     };
     const entry = await stampEnvelope(base);
@@ -979,6 +1361,7 @@ export async function voidLocalSale(
   reason: string,
   userId?: string | null
 ): Promise<void> {
+  requireRole('admin');
   await db.transaction(
     'rw',
     [db.localSales, db.localProducts, db.localCustomers, db.localAudit, db.localReturns, db.localAdjustments, db.localMeta, db.localOutbox],
@@ -1010,10 +1393,12 @@ export async function voidLocalSale(
         const net = item.quantity - Math.min(returnedQty.get(item.product_id) ?? 0, item.quantity);
         if (net > 0) {
           const adjustment: StockAdjustment = {
-            id: crypto.randomUUID(),
+            id: newId(),
             product_id: item.product_id,
             delta: net,
-            reason: 'void',
+            // The server constrains reason to the five stock-move kinds, so a
+            // void restock is 'other' and says why in the note.
+            reason: 'other',
             note: `void of sale ${saleId}`,
             created_at: nowIso(),
             updated_at: nowIso(),
@@ -1049,7 +1434,7 @@ export async function voidLocalSale(
       }
 
       // The void is a NEW VERSION of the sale row (LWW on the server).
-      const voided = await stampEnvelope({ ...sale, status: 'voided', updated_at: nowIso() });
+      const voided = await stampEnvelope<Sale>({ ...sale, status: 'voided', updated_at: nowIso() });
       await db.localSales.put(voided);
       await enqueueOutbox(voided, 'sales');
 
@@ -1060,6 +1445,7 @@ export async function voidLocalSale(
 }
 
 export async function updateLocalReturnStatus(id: string, status: string): Promise<void> {
+  requireRole('admin');
   await db.transaction(
     'rw',
     [db.localReturns, db.localProducts, db.localSales, db.localCustomers, db.localMeta, db.localOutbox],
@@ -1085,6 +1471,12 @@ export async function updateLocalReturnStatus(id: string, status: string): Promi
 
       // Restock once when a return completes (the goods come back for all types).
       if (status === 'completed') {
+        // A voided sale already reversed its stock and credit; completing a
+        // return against it would double-restock and double-refund.
+        const sale = await db.localSales.get(ret.sale_id);
+        if (sale && sale.status === 'voided') {
+          throw new Error('Cannot complete a return whose parent sale was voided');
+        }
         const product = await db.localProducts.get(ret.product_id);
         if (product) {
           await db.localProducts.put({ ...product, stock_quantity: product.stock_quantity + ret.quantity });
@@ -1094,7 +1486,6 @@ export async function updateLocalReturnStatus(id: string, status: string): Promi
         // customer. Only credit sales carry a balance in the system, so only
         // those are adjusted; cash/mpesa refunds leave the till physically.
         if (ret.return_type === 'refund' || ret.return_type === 'credit') {
-          const sale = await db.localSales.get(ret.sale_id);
           if (sale && sale.payment_method === 'credit' && sale.customer_id) {
             const customer = await db.localCustomers.get(sale.customer_id);
             if (customer) {
@@ -1129,7 +1520,7 @@ export async function ensureSyncEnvelopes(): Promise<void> {
     let reconciledCustomers = 0;
     let seq = (await db.localMeta.get(DEVICE_SEQ_KEY))?.value ?? 0;
     const deviceId = getDeviceId();
-    const mint = (row: SyncRow): SyncRow => {
+    const mint = <T extends object>(row: T): T & { device_id: string; device_seq: number } => {
       seq += 1;
       return { ...row, device_id: deviceId, device_seq: seq };
     };
@@ -1151,16 +1542,31 @@ export async function ensureSyncEnvelopes(): Promise<void> {
       }
     }
 
+    // 0. The walk-in placeholder is local-only: scrub any legacy envelope
+    //    fields and drop any stale outbox rows left by older seeds.
+    const walkIn = await db.localCustomers.get(WALK_IN_CUSTOMER_ID);
+    if (walkIn && (walkIn.device_id !== undefined || walkIn.device_seq !== undefined)) {
+      const cleaned: Customer = { ...walkIn };
+      delete cleaned.device_id;
+      delete cleaned.device_seq;
+      await db.localCustomers.put(cleaned);
+    }
+    const staleWalkIn = await db.localOutbox
+      .filter(e => e.table === 'customers' && (e.record as { id?: string }).id === WALK_IN_CUSTOMER_ID)
+      .toArray();
+    if (staleWalkIn.length > 0) await db.localOutbox.bulkDelete(staleWalkIn.map(e => e.seq));
+
     // 2. legacy balances → opening payment events (only where events disagree)
     const payments = await db.localPayments.toArray();
     const customersFresh = await db.localCustomers.toArray();
-    const derived = customerBalancesFromEvents(customersFresh, sales, returns, payments);
-    for (const c of customersFresh) {
+    const syncableCustomers = customersFresh.filter(c => c.id !== WALK_IN_CUSTOMER_ID);
+    const derived = customerBalancesFromEvents(syncableCustomers, sales, returns, payments);
+    for (const c of syncableCustomers) {
       const expected = derived.get(c.id) ?? 0;
       if (c.outstanding_balance !== expected) {
         const diff = c.outstanding_balance - expected;
         const payment: CreditPayment = {
-          id: crypto.randomUUID(),
+          id: newId(),
           customer_id: c.id,
           amount: -diff,
           method: 'opening',
@@ -1179,12 +1585,12 @@ export async function ensureSyncEnvelopes(): Promise<void> {
     }
 
     // 3. deterministic envelope backfill for the remaining un-stamped rows
-    const merged: { table: string; row: SyncRow; main: Table<SyncRow, string> }[] = [
-      ...(await db.localProducts.toArray()).map(row => ({ table: 'products', row, main: db.localProducts as Table<SyncRow, string> })),
-      ...(await db.localCustomers.toArray()).map(row => ({ table: 'customers', row, main: db.localCustomers as Table<SyncRow, string> })),
-      ...sales.map(row => ({ table: 'sales', row, main: db.localSales as Table<SyncRow, string> })),
-      ...returns.map(row => ({ table: 'returns', row, main: db.localReturns as Table<SyncRow, string> })),
-      ...audit.map(row => ({ table: 'audit_events', row, main: db.localAudit as Table<SyncRow, string> })),
+    const merged: { table: string; row: SyncRow; main: Table<unknown, string> }[] = [
+      ...(await db.localProducts.toArray()).map(row => ({ table: 'products', row: row as unknown as SyncRow, main: db.localProducts as unknown as Table<unknown, string> })),
+      ...(await db.localCustomers.toArray()).filter(row => row.id !== WALK_IN_CUSTOMER_ID).map(row => ({ table: 'customers', row: row as unknown as SyncRow, main: db.localCustomers as unknown as Table<unknown, string> })),
+      ...sales.map(row => ({ table: 'sales', row: row as unknown as SyncRow, main: db.localSales as unknown as Table<unknown, string> })),
+      ...returns.map(row => ({ table: 'returns', row: row as unknown as SyncRow, main: db.localReturns as unknown as Table<unknown, string> })),
+      ...audit.map(row => ({ table: 'audit_events', row: row as unknown as SyncRow, main: db.localAudit as unknown as Table<unknown, string> })),
     ];
     const pending = merged.filter(entry => entry.row.device_seq === undefined || entry.row.device_id === undefined);
     // Wait: sales/returns/audit/rows may have been re-read after step 2 — the
@@ -1196,7 +1602,7 @@ export async function ensureSyncEnvelopes(): Promise<void> {
       const ka = String(a.row.created_at ?? a.row.timestamp ?? '');
       const kb = String(b.row.created_at ?? b.row.timestamp ?? '');
       if (ka !== kb) return ka < kb ? -1 : 1;
-      return a.row.id < b.row.id ? -1 : a.row.id > b.row.id ? 1 : 0;
+      return String(a.row.id ?? '') < String(b.row.id ?? '') ? -1 : String(a.row.id ?? '') > String(b.row.id ?? '') ? 1 : 0;
     });
     for (const entry of pending) {
       const stamped = mint(entry.row);
@@ -1213,7 +1619,7 @@ export async function ensureSyncEnvelopes(): Promise<void> {
 
     if (stampedCount > 0 || reconciledCustomers > 0) {
       const note: LocalAuditEntry = {
-        id: crypto.randomUUID(),
+        id: newId(),
         user_id: null,
         action: 'sync_envelope_migration',
         table_name: 'localMeta',

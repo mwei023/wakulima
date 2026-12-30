@@ -1,15 +1,16 @@
 import { test, expect, type Page } from '@playwright/test';
+import { openApp, seedProductViaUi, posProductCard, TEST_PRODUCT } from './helpers';
 
 // Durability drills (Phase 1.4): the two failure modes that would cost the
 // shop real money — a sale silently lost across a reload, and a wiped
 // database that can't be restored from backup.
 
-const PRODUCT = 'Dairy Meal 70kg';
+const PRODUCT = TEST_PRODUCT.name;
 
 // The product card, not any hidden duplicate (a lingering toast can carry the
 // same product name and getByText would match it first).
 function productCard(page: Page) {
-  return page.locator('div.cursor-pointer', { hasText: PRODUCT }).first();
+  return posProductCard(page, PRODUCT);
 }
 
 async function makeCashSale(page: Page) {
@@ -21,8 +22,8 @@ async function makeCashSale(page: Page) {
 }
 
 test('a sale made offline survives a page reload', async ({ page, context }) => {
-  await page.goto('/');
-  await expect(page.getByText(PRODUCT)).toBeVisible({ timeout: 15000 });
+  await openApp(page);
+  await seedProductViaUi(page);
 
   // The reload below must be served by the PWA service worker, not the
   // (soon dead) network. Wait until the SW controls this page.
@@ -35,7 +36,7 @@ test('a sale made offline survives a page reload', async ({ page, context }) => 
 
   // Reload: app shell comes from the service worker, data from IndexedDB.
   await page.reload();
-  await expect(page.getByText(PRODUCT)).toBeVisible({ timeout: 20000 });
+  await expect(productCard(page)).toBeVisible({ timeout: 20000 });
 
   // The sale is still there: Sales tab shows a non-zero counted total.
   await page.getByRole('tab', { name: 'Sales' }).click();
@@ -46,8 +47,8 @@ test('a sale made offline survives a page reload', async ({ page, context }) => 
 });
 
 test('backup → wipe → restore: totals match', async ({ page }) => {
-  await page.goto('/');
-  await expect(page.getByText(PRODUCT)).toBeVisible({ timeout: 15000 });
+  await openApp(page);
+  await seedProductViaUi(page);
 
   // Two real sales to create money totals worth preserving.
   await makeCashSale(page);
@@ -64,13 +65,6 @@ test('backup → wipe → restore: totals match', async ({ page }) => {
   test.setTimeout(120_000); // heavy drill: sales + wipe + reload + restore
   await page.getByRole('tab', { name: 'Backup' }).click();
   await expect(page.getByRole('button', { name: /Download Full Backup/ })).toBeVisible({ timeout: 15000 });
-  // Known app quirk (toast dedupe is Phase 3 backlog): the 'Sale Completed'
-  // toast lingers and intercepts pointer events on the bottom-right buttons.
-  // Neutralize it so the drill can use the backup controls.
-  await page.addStyleTag({
-    content:
-      '[role="region"][aria-label*="Notifications"], [role="region"][aria-label*="Notifications"] * { pointer-events: none !important; }',
-  });
   const [download] = await Promise.all([
     page.waitForEvent('download'),
     page.getByRole('button', { name: /Download Full Backup/ }).click(),
@@ -91,9 +85,11 @@ test('backup → wipe → restore: totals match', async ({ page }) => {
       })
   );
 
-  // Reload: the app reseeds an empty till — sales and totals are gone.
+  // Reload: the app boots blank (no demo seeding) — sales and the product
+  // are gone until the backup is restored.
   await page.reload();
-  await expect(page.getByText(PRODUCT)).toBeVisible({ timeout: 15000 });
+  await expect(page.getByText('Cart is empty')).toBeVisible({ timeout: 15000 });
+  await expect(productCard(page)).toHaveCount(0);
   await page.getByRole('tab', { name: 'Sales' }).click();
   await expect(page.getByText(/Counted total/)).toContainText(/(KES|Ksh|K Sh)\s*0$/);
 

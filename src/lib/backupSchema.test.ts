@@ -20,6 +20,8 @@ const validPayload: BackupPayload = {
     items: [{ id: 'i1', sale_id: 's1', product_id: 'p1', product_name: 'Fertilizer', quantity: 1, unit_price: 500, total_line: 500 }],
   }],
   returns: [],
+  payments: [],
+  adjustments: [],
   audit: [],
 };
 
@@ -33,6 +35,21 @@ describe('backup payload schema', () => {
     expect(backupPayloadSchema.safeParse({ ...validPayload, schema_version: 2 }).success).toBe(true);
     expect(backupPayloadSchema.safeParse({ ...validPayload, schema_version: 3 }).success).toBe(true);
     expect(backupPayloadSchema.safeParse({ ...validPayload, schema_version: 3, meta: [{ key: 'receipt_seq', value: 4 }] }).success).toBe(true);
+  });
+
+  it('accepts v4 payloads with users (hashed PINs) and shop settings', () => {
+    const v4 = {
+      ...validPayload,
+      schema_version: 4,
+      users: [{
+        id: 'u1', email: 'owner@shop.local', full_name: 'Owner', role: 'admin',
+        pin_hash: 'sha256-iter$10$aa$bb', created_at: '2026-01-01T00:00:00.000Z',
+      }],
+      settings: { lanUrl: 'https://shop.example.com', lanToken: 'tok', mpesaUrl: 'https://shop.example.com', mpesaToken: 'tok' },
+    };
+    expect(backupPayloadSchema.safeParse(v4).success).toBe(true);
+    expect(backupPayloadSchema.safeParse({ ...v4, users: [{ ...v4.users[0], role: 'root' }] }).success).toBe(false);
+    expect(backupPayloadSchema.safeParse({ ...v4, settings: { lanUrl: 5 } }).success).toBe(false);
   });
 
   it('rejects unknown schema versions', () => {

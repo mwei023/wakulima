@@ -7,7 +7,7 @@ import { Button } from '@/components/ui/button';
 import { Badge, type BadgeProps } from '@/components/ui/badge';
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Label } from '@/components/ui/label';
-import { Users, Search, Plus, CreditCard, AlertTriangle } from 'lucide-react';
+import { Users, Plus, CreditCard, AlertTriangle } from 'lucide-react';
 import { formatCurrency, kesToCents } from '@/lib/utils';
 import { toast } from '@/hooks/use-toast';
 

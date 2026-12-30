@@ -88,10 +88,11 @@ export const ReportsView = () => {
   // Low stock products
   const lowStockProducts = products.filter(p => p.stock_quantity <= p.reorder_level);
 
-  const exportToCSV = (data: Record<string, unknown>[], filename: string) => {
+  const exportToCSV = <T extends object>(data: T[], filename: string) => {
+    const rows = data as unknown as Record<string, unknown>[];
     const csvContent = "data:text/csv;charset=utf-8," 
-      + Object.keys(data[0]).join(",") + "\n"
-      + data.map(row => Object.values(row).join(",")).join("\n");
+      + Object.keys(rows[0]).join(",") + "\n"
+      + rows.map(row => Object.values(row).join(",")).join("\n");
     
     const encodedUri = encodeURI(csvContent);
     const link = document.createElement("a");

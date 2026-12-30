@@ -1,0 +1,42 @@
+# Wakulima one-box HTTPS front door (Docker Compose service "caddy").
+# Serves the built PWA at https://{$DOMAIN} and reverse-proxies the shop
+# services under the same origin, so the till needs no server URLs in Settings:
+#   /sync/*                  -> sync-api (pair, push, pull)
+#   /devices, /devices/*     -> sync-api (admin mint / list / revoke / rotate)
+#   /healthz                 -> sync-api health
+#   /backup, /latest, /snapshots -> backup-receiver (snapshot push/restore)
+#   /mpesa/*                 -> Daraja bridge (prefix stripped)
+#
+# Caddy obtains and renews the TLS certificate automatically. Point the
+# domain's DNS A/AAAA record at the server before starting the stack.
+
+{$DOMAIN} {
+	encode zstd gzip
+
+	@api path /sync/* /devices /devices/* /healthz
+	handle @api {
+		reverse_proxy sync-api:8788
+	}
+
+	handle /backup {
+		reverse_proxy backup-receiver:8787
+	}
+
+	handle /latest {
+		reverse_proxy backup-receiver:8787
+	}
+
+	handle /snapshots {
+		reverse_proxy backup-receiver:8787
+	}
+
+	handle_path /mpesa/* {
+		reverse_proxy mpesa-daraja:8789
+	}
+
+	handle {
+		root * /srv/dist
+		try_files {path} /index.html
+		file_server
+	}
+}

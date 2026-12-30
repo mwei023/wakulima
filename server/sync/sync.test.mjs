@@ -64,7 +64,9 @@ beforeAll(async () => {
   await pool.query(schema); // simple-query protocol runs the whole file
 
   // Fresh isolation for every test run: wipe everything after schema setup.
-  await pool.query('truncate devices, products, customers, sales, sale_items, returns, payments, adjustments, audit_events');
+  await pool.query(
+    'truncate devices, products, customers, sales, sale_items, returns, payments, adjustments, audit_events, sync_gaps, sync_log restart identity cascade',
+  );
 
   process.env.ADMIN_TOKEN = adminToken;
   const started = await startSyncServer({ pool, port: 0 });
@@ -100,7 +102,12 @@ const envelope = (seq, extra = {}) => ({
 async function mintDevice(name) {
   const res = await post('/devices', { name }, { 'x-admin-token': adminToken });
   expect(res.status).toBe(201);
-  return { id: res.body.device.id, token: res.body.token };
+  return {
+    id: res.body.device.id,
+    deviceNo: res.body.device.device_no,
+    receiptBase: res.body.receipt_base,
+    token: res.body.token,
+  };
 }
 
 const pushHeaders = t => ({ 'x-device-token': t });
@@ -117,6 +124,44 @@ describe('sync API against real Postgres', () => {
     if (!ctx) return;
     const res = await post('/devices', { name: 'rogue' }, { 'x-admin-token': 'wrong' });
     expect(res.status).toBe(403);
+  });
+
+  it.skipIf(!canRun)('pairs a fresh device with the shop code, and refuses bad or disabled codes', async () => {
+    if (!ctx) return;
+    const prevPair = process.env.SHOP_PAIRING_CODE;
+    const prevBackup = process.env.BACKUP_TOKEN;
+    try {
+      delete process.env.SHOP_PAIRING_CODE;
+      delete process.env.BACKUP_TOKEN;
+      const disabled = await post('/sync/pair', { code: 'anything', device_name: 'new-phone' });
+      expect(disabled.status).toBe(503);
+
+      process.env.SHOP_PAIRING_CODE = 'shop-code-xyz';
+      const wrong = await post('/sync/pair', { code: 'nope', device_name: 'new-phone' });
+      expect(wrong.status).toBe(403);
+
+      const noName = await post('/sync/pair', { code: 'shop-code-xyz', device_name: '  ' });
+      expect(noName.status).toBe(400);
+
+      const ok = await post('/sync/pair', { code: 'shop-code-xyz', device_name: 'replacement-phone' });
+      expect(ok.status).toBe(201);
+      expect(ok.body).toMatchObject({
+        ok: true,
+        device: { name: 'replacement-phone', device_no: expect.any(Number) },
+        token: expect.stringMatching(/^wk_/),
+      });
+      expect(ok.body.receipt_base).toBe(ok.body.device.device_no * 1_000_000);
+
+      // The freshly paired token authenticates a push right away.
+      const push = await post('/sync/push', { records: {} }, pushHeaders(ok.body.token));
+      expect(push.status).toBe(200);
+      expect(push.body.receipt_base).toBe(ok.body.receipt_base);
+    } finally {
+      if (prevPair === undefined) delete process.env.SHOP_PAIRING_CODE;
+      else process.env.SHOP_PAIRING_CODE = prevPair;
+      if (prevBackup === undefined) delete process.env.BACKUP_TOKEN;
+      else process.env.BACKUP_TOKEN = prevBackup;
+    }
   });
 
   it.skipIf(!canRun)('mints a device token that is shown once and authenticates pushes', async () => {
@@ -259,6 +304,156 @@ describe('sync API against real Postgres', () => {
     expect(events[0].record.deleted_at).toBeNull();
     expect(events[1].record.deleted_at).toBe('2026-10-18T11:00:00.000Z');
   });
+
+  // ---- deployment hardening: the failures the original suite could not see ----
+
+  it.skipIf(!canRun)('answers a browser preflight (the till is a different origin)', async () => {
+    if (!ctx) return;
+    const res = await fetch(`${ctx.baseUrl}/sync/push`, {
+      method: 'OPTIONS',
+      headers: {
+        origin: 'http://192.168.1.20:8080',
+        'access-control-request-method': 'POST',
+        'access-control-request-headers': 'content-type,x-device-token',
+        'access-control-request-private-network': 'true',
+      },
+    });
+    expect(res.status).toBe(204);
+    expect(res.headers.get('access-control-allow-origin')).toBe('http://192.168.1.20:8080');
+    expect(res.headers.get('access-control-allow-headers')).toContain('x-device-token');
+    expect(res.headers.get('access-control-allow-private-network')).toBe('true');
+  });
+
+  it.skipIf(!canRun)('rejects a malformed row with 400 + the offending record id', async () => {
+    if (!ctx) return;
+    const dev = await mintDevice('malformed');
+    const row = envelope(1, {
+      id: '66666666-6666-4666-8666-666666666661',
+      // `name` deliberately missing
+      opening_stock: 1, category: 'Feed', unit: 'bag',
+      selling_price: 100, cost_price: 100, reorder_level: 0, barcode: null,
+    });
+    const res = await post('/sync/push', { records: { products: [row] } }, pushHeaders(dev.token));
+    expect(res.status).toBe(400);
+    expect(res.body).toMatchObject({ ok: false, table: 'products', record_id: row.id });
+  });
+
+  it.skipIf(!canRun)('maps a CHECK violation to 400 (not a 500 that wedges the till)', async () => {
+    if (!ctx) return;
+    const dev = await mintDevice('bad-check');
+    const row = envelope(1, {
+      id: '66666666-6666-4666-8666-666666666662',
+      opening_stock: 1, name: 'Bad price', category: 'Feed', unit: 'bag',
+      selling_price: -1, cost_price: 100, reorder_level: 0, barcode: null,
+    });
+    const res = await post('/sync/push', { records: { products: [row] } }, pushHeaders(dev.token));
+    expect(res.status).toBe(400);
+    expect(res.body.record_id).toBe(row.id);
+    // Nothing was half-written by the rejected transaction.
+    const still = await ctx.pool.query('select 1 from products where id = $1', [row.id]);
+    expect(still.rowCount).toBe(0);
+  });
+
+  it.skipIf(!canRun)('gives each device a 1,000,000-number receipt block', async () => {
+    if (!ctx) return;
+    const a = await mintDevice('receipts-a');
+    const b = await mintDevice('receipts-b');
+    expect(a.receiptBase).toBe(a.deviceNo * 1_000_000);
+    expect(b.receiptBase % 1_000_000).toBe(0);
+    expect(a.receiptBase).not.toBe(b.receiptBase);
+
+    const push = await post('/sync/push', { records: {} }, pushHeaders(a.token));
+    expect(push.status).toBe(200);
+    expect(push.body.receipt_base).toBe(a.receiptBase);
+  });
+
+  it.skipIf(!canRun)('revokes and rotates a till token without a server restart', async () => {
+    if (!ctx) return;
+    const lost = await mintDevice('lost-till');
+    const revoke = await post(`/devices/${lost.id}/revoke`, {}, { 'x-admin-token': adminToken });
+    expect(revoke.status).toBe(200);
+
+    const denied = await post('/sync/push', { records: {} }, pushHeaders(lost.token));
+    expect(denied.status).toBe(401);
+
+    const rotated = await post(`/devices/${lost.id}/rotate`, {}, { 'x-admin-token': adminToken });
+    expect(rotated.status).toBe(200);
+    expect(rotated.body.token).toMatch(/^wk_/);
+    expect(rotated.body.token).not.toBe(lost.token);
+
+    const allowed = await post('/sync/push', { records: {} }, pushHeaders(rotated.body.token));
+    expect(allowed.status).toBe(200);
+    const stale = await post('/sync/push', { records: {} }, pushHeaders(lost.token));
+    expect(stale.status).toBe(401);
+  });
+
+  it.skipIf(!canRun)('lists the fleet for the admin without leaking token hashes', async () => {
+    if (!ctx) return;
+    const res = await fetch(`${ctx.baseUrl}/devices`, { headers: { 'x-admin-token': adminToken } });
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.devices.length).toBeGreaterThan(0);
+    expect(JSON.stringify(body)).not.toContain('token_hash');
+    expect(JSON.stringify(body)).not.toContain('wk_');
+  });
+
+  it.skipIf(!canRun)('advances past a client-quarantined gap and records it for audit', async () => {
+    if (!ctx) return;
+    const dev = await mintDevice('gap-till');
+    const first = envelope(1, {
+      id: '67676767-6767-4676-8676-676767676761', opening_stock: 1,
+      name: 'Gap product', category: 'Feed', unit: 'bag',
+      selling_price: 100, cost_price: 100, reorder_level: 0, barcode: null,
+    });
+    const p1 = await post('/sync/push', { records: { products: [first] } }, pushHeaders(dev.token));
+    expect(p1.status).toBe(200);
+
+    // seq 2 was refused earlier and dropped client-side; seq 3 is now ready.
+    const third = envelope(3, {
+      id: '67676767-6767-4676-8676-676767676763', opening_stock: 2,
+      name: 'After the hole', category: 'Feed', unit: 'bag',
+      selling_price: 100, cost_price: 100, reorder_level: 0, barcode: null,
+    });
+    const p2 = await post(
+      '/sync/push',
+      {
+        records: { products: [third] },
+        gaps: [{ device_seq: 2, table: 'products', record_id: 'dead-row', reason: 'clock_skew' }],
+      },
+      pushHeaders(dev.token)
+    );
+    expect(p2.status).toBe(200);
+    expect(p2.body.acked_through).toBe(3);
+
+    const gaps = await ctx.pool.query('select device_seq, table_name, reason from sync_gaps where device_id = $1', [dev.id]);
+    expect(gaps.rows).toEqual([{ device_seq: '2', table_name: 'products', reason: 'clock_skew' }]);
+  });
+
+  it.skipIf(!canRun)('does not re-append an already-stored sale_item on push replay', async () => {
+    if (!ctx) return;
+    const dev = await mintDevice('replay-till');
+    const sale = envelope(1, {
+      id: '68686868-6868-4686-8686-686868686861',
+      customer_id: null, total_amount: 500, payment_method: 'cash',
+      mpesa_reference: null, receipt_number: 1, status: 'completed',
+      timestamp: '2026-10-18T12:00:00.000Z', store_id: 'main-store',
+    });
+    const item = {
+      id: '68686868-6868-4686-8686-686868686862', sale_id: sale.id,
+      product_id: '68686868-6868-4686-8686-686868686863', product_name: 'Replayed line',
+      quantity: 1, unit_price: 500, total_line: 500, item_seq: 1,
+    };
+    const body = { records: { sales: [sale], sale_items: [item] } };
+    expect((await post('/sync/push', body, pushHeaders(dev.token))).status).toBe(200);
+    // A retry after a lost ack replays the identical batch.
+    expect((await post('/sync/push', body, pushHeaders(dev.token))).status).toBe(200);
+
+    const logged = await ctx.pool.query(
+      "select count(*)::int as n from sync_log where table_name = 'sale_items' and record->>'id' = $1",
+      [item.id]
+    );
+    expect(logged.rows[0].n).toBe(1);
+  });
 });
 
 // ======================================================================
@@ -320,6 +515,15 @@ function bootTill(name) {
     DexieMod.Dexie.dependencies.IDBKeyRange = fi.IDBKeyRange;
     const dbMod = await import('../../src/lib/db');
     const scMod = await import('../../src/lib/sync-client');
+    const authMod = await import('../../src/lib/auth');
+    // Each till needs a signed-in admin for admin data-layer operations.
+    const admin = authMod.createLocalUser({
+      full_name: `Drill Admin ${name}`,
+      email: `${name}@wakulima.local`,
+      role: 'admin',
+      pin: '1234',
+    });
+    authMod.setSession(admin);
     // Mint + cache this till's device uuid NOW, while its own storage shim is
     // the global: the mint is lazy, and a first call made after another till
     // boots would land in the wrong shard. Fresh factories never run the v7

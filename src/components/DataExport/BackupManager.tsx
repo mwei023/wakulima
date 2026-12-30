@@ -1,6 +1,7 @@
-import React, { useState, useRef } from 'react';
+import { useState, useRef } from 'react';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
+import { Badge } from '@/components/ui/badge';
 import { Progress } from '@/components/ui/progress';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { useStore } from '@/store/useStore';
@@ -8,13 +9,14 @@ import { formatDate, formatCurrency, activeSales, centsToKes } from '@/lib/utils
 import { toast } from '@/hooks/use-toast';
 import { 
   Download, Database, FileText, Shield,
-  Calendar, AlertCircle, Clock, Upload
+  Calendar, AlertCircle, Clock, Upload, Server
 } from 'lucide-react';
 import * as XLSX from 'xlsx';
 import jsPDF from 'jspdf';
-import { createBackupPayload, restoreFromPayload, BackupPayload } from '@/lib/backup';
+import { createBackupPayload, saveRollingBackup, restoreFromPayload, BackupPayload } from '@/lib/backup';
 import { markManualExport } from '@/lib/backupReminder';
 import { backupPayloadSchema } from '@/lib/backupSchema';
+import { getLanBackupConfig, fetchLatestLanSnapshot, type LanSnapshot } from '@/lib/lanBackup';
 
 export const BackupManager = () => {
   const { products, customers, sales, pendingOrders, loadData } = useStore();
@@ -22,6 +24,10 @@ export const BackupManager = () => {
   const [exportProgress, setExportProgress] = useState(0);
   const [isRestoring, setIsRestoring] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const [lanReceiverUrl] = useState(() => getLanBackupConfig().url);
+  const [lanSnapshot, setLanSnapshot] = useState<LanSnapshot | null>(null);
+  const [lanState, setLanState] = useState<'idle' | 'checking' | 'restoring'>('idle');
+  const [lanError, setLanError] = useState<string | null>(null);
 
   const exportToExcel = async (dataType: 'all' | 'products' | 'customers' | 'sales') => {
     setIsExporting(true);
@@ -283,6 +289,63 @@ export const BackupManager = () => {
     }
   };
 
+  /** Read-only step: fetch + validate the newest snapshot before anything is replaced. */
+  const checkLanBackup = async () => {
+    setLanState('checking');
+    setLanError(null);
+    try {
+      setLanSnapshot(await fetchLatestLanSnapshot());
+    } catch (error) {
+      setLanSnapshot(null);
+      setLanError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setLanState('idle');
+    }
+  };
+
+  const restoreFromLanBackup = async () => {
+    if (!lanSnapshot) return;
+    const { payload, counts, createdAt } = lanSnapshot;
+    // Sales that exist only on this till would be destroyed by an older
+    // snapshot — the operator must see that before confirming.
+    const localOnlySales = sales.filter(s => s.timestamp > createdAt).length;
+    const warning = localOnlySales > 0
+      ? `\n\nWARNING: ${localOnlySales} sale(s) on this till are newer than this snapshot and will be LOST.`
+      : '';
+    if (!window.confirm(
+      `Restore will REPLACE all current data (products, customers, sales, returns, audit) ` +
+      `with the snapshot from the backup computer dated ${new Date(createdAt).toLocaleString()}: ` +
+      `${counts.products} products, ${counts.customers} customers, ${counts.sales} sales.` +
+      `${warning}\n\nContinue?`
+    )) {
+      return;
+    }
+    setLanState('restoring');
+    setLanError(null);
+    try {
+      // Keep a copy of what is about to be replaced in the local rolling
+      // backups, so a wrong choice is recoverable without internet.
+      await saveRollingBackup();
+      await restoreFromPayload(payload);
+      await loadData();
+      setLanSnapshot(null);
+      toast({
+        title: 'Restored from backup computer',
+        description: `Restored ${counts.products} products and ${counts.sales} sales from ${formatDate(createdAt)}. A copy of the replaced data was kept in local rolling backups.`,
+      });
+    } catch (error) {
+      console.error('LAN restore error:', error);
+      setLanError(error instanceof Error ? error.message : 'Restore failed');
+      toast({
+        title: 'Restore failed',
+        description: error instanceof Error ? error.message : 'The snapshot could not be restored',
+        variant: 'destructive',
+      });
+    } finally {
+      setLanState('idle');
+    }
+  };
+
   const getBackupStats = () => {
     const totalSize = products.length + customers.length + sales.length + pendingOrders.length;
     const stockValue = products.reduce((sum, product) => 
@@ -481,6 +544,76 @@ export const BackupManager = () => {
           </CardContent>
         </Card>
       </div>
+
+      {/* Restore from the LAN backup receiver (ADR-001 Phase 2.1) */}
+      <Card>
+        <CardHeader>
+          <CardTitle className="flex items-center gap-2">
+            <Server className="h-5 w-5" />
+            Restore from the Backup Computer
+          </CardTitle>
+        </CardHeader>
+        <CardContent className="space-y-3">
+          <p className="text-sm text-muted-foreground">
+            Pulls the newest snapshot from the shop's backup receiver over the LAN, using the
+            receiver URL and token from Settings. Useful when this till loses its data: the
+            snapshot is checked and shown before anything is replaced.
+          </p>
+          {!lanReceiverUrl && (
+            <Alert>
+              <AlertCircle className="h-4 w-4" />
+              <AlertDescription>
+                No backup receiver is configured. Set its URL and token under Settings → Off-device backup first.
+              </AlertDescription>
+            </Alert>
+          )}
+          {lanError && (
+            <Alert variant="destructive">
+              <AlertCircle className="h-4 w-4" />
+              <AlertDescription>{lanError}</AlertDescription>
+            </Alert>
+          )}
+
+          {lanSnapshot && (
+            <div className="rounded-md border p-3 space-y-1 text-sm">
+              <div className="flex items-center justify-between">
+                <span className="font-medium">Snapshot on the backup computer</span>
+                <Badge variant="secondary">{new Date(lanSnapshot.createdAt).toLocaleString()}</Badge>
+              </div>
+              <p className="text-muted-foreground">
+                {lanSnapshot.counts.products} products · {lanSnapshot.counts.customers} customers ·{' '}
+                {lanSnapshot.counts.sales} sales · {lanSnapshot.counts.returns} returns
+              </p>
+              <p className="text-muted-foreground">
+                This till currently holds {products.length} products · {customers.length} customers ·{' '}
+                {sales.length} sales · restoring replaces them.
+              </p>
+              {sales.some(s => s.timestamp > lanSnapshot.createdAt) && (
+                <p className="text-destructive">
+                  Some sales on this till are newer than this snapshot and will be lost.
+                </p>
+              )}
+            </div>
+          )}
+
+          <div className="flex flex-wrap gap-2">
+            <Button
+              onClick={() => void checkLanBackup()}
+              variant="outline"
+              disabled={isRestoring || lanState !== 'idle' || lanReceiverUrl.length === 0}
+            >
+              {lanState === 'checking' ? 'Checking…' : 'Check backup computer'}
+            </Button>
+            <Button
+              onClick={() => void restoreFromLanBackup()}
+              variant="destructive"
+              disabled={!lanSnapshot || lanState !== 'idle' || isRestoring}
+            >
+              {lanState === 'restoring' ? 'Restoring…' : 'Restore this snapshot'}
+            </Button>
+          </div>
+        </CardContent>
+      </Card>
     </div>
   );
 };

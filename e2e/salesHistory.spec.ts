@@ -1,13 +1,14 @@
 import { test, expect } from '@playwright/test';
+import { openApp, seedProductViaUi, posProductCard } from './helpers';
 
 // Admin voids a completed sale from the Sales history tab.
 // A fresh context has no session, and the app defaults to the admin user.
 test('admin can void a completed sale from sales history', async ({ page }) => {
-  await page.goto('/');
+  await openApp(page);
+  await seedProductViaUi(page);
 
   // Make one cash sale.
-  await expect(page.getByText('Dairy Meal 70kg')).toBeVisible({ timeout: 15000 });
-  await page.getByText('Dairy Meal 70kg').first().click();
+  await posProductCard(page).click();
   await expect(page.getByText('Cart (1 items)')).toBeVisible();
   await page.getByRole('button', { name: /Complete Sale/ }).click();
   await expect(page.getByText('Sale Completed').first()).toBeVisible({ timeout: 10000 });

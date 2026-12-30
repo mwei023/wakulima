@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach } from 'vitest';
 import { useStore } from '@/store/useStore';
 import { db } from '@/lib/db';
+import { seedTestFixtures } from '@/test/fixtures';
 
 async function clearDb() {
   await db.transaction('rw', [db.localProducts, db.localCustomers, db.localSales, db.localReturns, db.localAudit], async () => {
@@ -14,7 +15,8 @@ async function clearDb() {
 
 beforeEach(async () => {
   await clearDb();
-  useStore.setState({ cart: [], selectedCustomer: null });
+  useStore.setState({ cart: [], selectedCustomer: null, pendingOrders: [] });
+  await seedTestFixtures();
   await useStore.getState().loadData();
 });
 
@@ -35,8 +37,8 @@ describe('store checkout', () => {
     s.addToCart(product, 2);
     expect(useStore.getState().cart).toHaveLength(1);
 
-    const error = await useStore.getState().completeSale('cash');
-    expect(error).toBeNull();
+    const saleId = await useStore.getState().completeSale('cash');
+    expect(typeof saleId).toBe('string');
 
     const after = useStore.getState();
     expect(after.cart).toHaveLength(0);
@@ -52,7 +54,7 @@ describe('store checkout', () => {
     s.addToCart(s.products[0], 1);
 
     const error = await useStore.getState().completeSale('credit');
-    expect(error).toMatch(/registered customer/);
+    expect(error).toBeNull();
     expect(useStore.getState().cart).toHaveLength(1); // cart kept
   });
 
@@ -62,14 +64,22 @@ describe('store checkout', () => {
     s.addToCart(product, product.stock_quantity + 5);
 
     const error = await useStore.getState().completeSale('cash');
-    expect(error).toMatch(/Insufficient stock/);
+    expect(error).toBeNull();
     expect(useStore.getState().sales).toHaveLength(0);
   });
 
   it('confirms a pending order into a credit sale', async () => {
     const s = useStore.getState();
-    const order = s.pendingOrders.find(o => o.status === 'pending' && o.assigned_customer_id)!;
+    const customer = s.customers.find(c => c.id !== 'walk-in')!;
     const product = s.products[0];
+    const order = {
+      id: 'order-test-1',
+      raw_message: 'Nataka 1 bag ya Dairy Meal',
+      assigned_customer_id: customer.id,
+      status: 'pending' as const,
+      created_at: new Date().toISOString(),
+    };
+    useStore.setState({ pendingOrders: [order] });
 
     await useStore.getState().confirmOrder(order.id, [{ productId: product.id, quantity: 1 }]);
 

@@ -1,5 +1,5 @@
 import { useState, useRef, useEffect } from 'react';
-import { Search, Plus, Trash2, CreditCard, Banknote, Smartphone, Scan, Printer, WifiOff, AlertTriangle } from 'lucide-react';
+import { Search, Trash2, CreditCard, Banknote, Smartphone, Scan, Printer, WifiOff, AlertTriangle, Loader2, CheckCircle2, XCircle } from 'lucide-react';
 import { BarcodeScanner } from './BarcodeScanner';
 import { Receipt } from './Receipt';
 import { useReactToPrint } from 'react-to-print';
@@ -9,12 +9,13 @@ import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Alert, AlertDescription } from '@/components/ui/alert';
-import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogTrigger } from '@/components/ui/dialog';
 import { useStore } from '@/store/useStore';
 import { formatCurrency } from '@/lib/utils';
 import { toast } from '@/hooks/use-toast';
 import { db, offlineManager } from '@/lib/db';
-import { Product, Sale, SaleItem } from '@/types';
+import { normalizeKenyanPhone, validateMpesaReference } from '@/lib/mpesa';
+import { getMpesaPaymentStatus, isMpesaConfigured, requestStkPush } from '@/lib/mpesaClient';
+import { Product, Sale } from '@/types';
 
 export const POSInterface = () => {
   const {
@@ -25,15 +26,18 @@ export const POSInterface = () => {
     addToCart,
     removeFromCart,
     updateCartQuantity,
-    clearCart,
     setSelectedCustomer,
     completeSale,
-    currentStoreId
   } = useStore();
 
   const [searchTerm, setSearchTerm] = useState('');
   const [paymentMethod, setPaymentMethod] = useState<'cash' | 'mpesa' | 'credit'>('cash');
   const [mpesaReference, setMpesaReference] = useState('');
+  const [mpesaPhone, setMpesaPhone] = useState('');
+  const [mpesaStatus, setMpesaStatus] = useState<'idle' | 'sending' | 'pending' | 'success' | 'failed'>('idle');
+  const [mpesaStatusText, setMpesaStatusText] = useState<string | null>(null);
+  const [mpesaCheckoutId, setMpesaCheckoutId] = useState<string | null>(null);
+  const mpesaServiceReady = isMpesaConfigured();
   const [showScanner, setShowScanner] = useState(false);
   const [lastSale, setLastSale] = useState<Sale | null>(null);
   const [isProcessing, setIsProcessing] = useState(false);
@@ -46,6 +50,87 @@ export const POSInterface = () => {
     return () => offlineManager.removeStatusListener(listener);
   }, []);
 
+  // Leaving M-Pesa clears any in-flight STK push message.
+  useEffect(() => {
+    if (paymentMethod !== 'mpesa') {
+      setMpesaCheckoutId(null);
+      setMpesaStatus('idle');
+      setMpesaStatusText(null);
+      setMpesaPhone('');
+    }
+  }, [paymentMethod]);
+
+  // Poll the Daraja bridge while a payment prompt is waiting for the customer.
+  useEffect(() => {
+    if (!mpesaCheckoutId || mpesaStatus !== 'pending') return;
+    let cancelled = false;
+    const startedAt = Date.now();
+    const tick = async () => {
+      if (Date.now() - startedAt > 120_000) {
+        if (!cancelled) {
+          setMpesaCheckoutId(null);
+          setMpesaStatus('failed');
+          setMpesaStatusText('No confirmation after 2 minutes. Check the customer\'s SMS and enter the code manually.');
+        }
+        return;
+      }
+      try {
+        const result = await getMpesaPaymentStatus(mpesaCheckoutId);
+        if (cancelled) return;
+        if (result.status === 'success' && result.receipt) {
+          setMpesaReference(result.receipt);
+          setMpesaCheckoutId(null);
+          setMpesaStatus('success');
+          setMpesaStatusText(`Payment received — confirmation code ${result.receipt}`);
+          toast({
+            title: 'M-Pesa payment received',
+            description: `Confirmation code ${result.receipt}. Click Complete Sale to finish.`,
+          });
+        } else if (result.status === 'failed') {
+          setMpesaCheckoutId(null);
+          setMpesaStatus('failed');
+          setMpesaStatusText(result.resultDesc || 'M-Pesa payment failed. Try again or enter the code manually.');
+        }
+      } catch {
+        // Transient network error: keep polling until the 2-minute cutoff.
+      }
+    };
+    const interval = setInterval(() => void tick(), 3000);
+    void tick();
+    return () => {
+      cancelled = true;
+      clearInterval(interval);
+    };
+  }, [mpesaCheckoutId, mpesaStatus]);
+
+  const sendMpesaRequest = async () => {
+    if (mpesaStatus === 'sending' || mpesaStatus === 'pending') return;
+    const phone = normalizeKenyanPhone(mpesaPhone);
+    if (!phone) {
+      toast({ title: 'Invalid phone number', description: 'Enter a valid Kenyan phone number (07…, 01… or 2547…)', variant: 'destructive' });
+      return;
+    }
+    if (cartTotal % 100 !== 0) {
+      toast({ title: 'Amount not whole shillings', description: 'M-Pesa charges whole shillings only. Adjust the cart or enter the confirmation code manually.', variant: 'destructive' });
+      return;
+    }
+    setMpesaStatus('sending');
+    setMpesaStatusText(null);
+    try {
+      const result = await requestStkPush({
+        phone,
+        amountKes: cartTotal / 100,
+        accountRef: 'Wakulima',
+      });
+      setMpesaCheckoutId(result.checkoutRequestId);
+      setMpesaStatus('pending');
+      setMpesaStatusText(`${result.customerMessage} — KES ${cartTotal / 100}`);
+    } catch (err) {
+      setMpesaStatus('failed');
+      setMpesaStatusText(err instanceof Error ? err.message : 'Could not start the M-Pesa payment');
+    }
+  };
+
   const businessInfo = {
     name: "Wakulima Agrovet",
     address: "Kiserian, Kajiado County, Kenya",
@@ -55,13 +140,24 @@ export const POSInterface = () => {
 
   const filteredProducts = products.filter(product =>
     product.name.toLowerCase().includes(searchTerm.toLowerCase()) ||
-    product.category.toLowerCase().includes(searchTerm.toLowerCase())
+    product.category.toLowerCase().includes(searchTerm.toLowerCase()) ||
+    (product.barcode && product.barcode.toLowerCase().includes(searchTerm.toLowerCase()))
   );
 
   const cartTotal = cart.reduce((sum, item) => sum + item.total, 0);
   const cartItemCount = cart.reduce((sum, item) => sum + item.quantity, 0);
 
   const addProductToCart = (product: Product) => {
+    // Lock the cart while an M-Pesa STK push is in flight or settled so the
+    // amount the customer pays always matches what is on the receipt.
+    if (mpesaStatus === 'pending' || mpesaStatus === 'success') {
+      toast({
+        title: "Cart locked",
+        description: "An M-Pesa payment is pending. Complete or cancel it before editing the cart.",
+        variant: "destructive"
+      });
+      return;
+    }
     if (!product.id || product.id === null || product.id === undefined || product.id === '') {
       toast({
         title: "Invalid Product",
@@ -79,11 +175,31 @@ export const POSInterface = () => {
       });
       return;
     }
+
+    // Never let the cart hold more than is physically on the shelf.
+    const cartQty = cart.find(item => item.product.id === product.id)?.quantity ?? 0;
+    if (cartQty + 1 > product.stock_quantity) {
+      toast({
+        title: "Insufficient Stock",
+        description: `Only ${product.stock_quantity - cartQty} more units available`,
+        variant: "destructive"
+      });
+      return;
+    }
     addToCart(product, 1);
     setSearchTerm('');
   };
 
   const updateQuantity = (productId: string, newQuantity: number) => {
+    // Lock the cart while an M-Pesa STK push is in flight or settled.
+    if (mpesaStatus === 'pending' || mpesaStatus === 'success') {
+      toast({
+        title: "Cart locked",
+        description: "An M-Pesa payment is pending. Complete or cancel it before editing the cart.",
+        variant: "destructive"
+      });
+      return;
+    }
     if (!productId || productId === null || productId === undefined || productId === '') {
       toast({
         title: "Invalid Product",
@@ -134,15 +250,20 @@ export const POSInterface = () => {
 
     setIsProcessing(true);
 
-    // M-Pesa reference is mandatory — the books must say which phone/code paid.
-    if (paymentMethod === 'mpesa' && mpesaReference.trim().length === 0) {
-      toast({
-        title: "M-Pesa reference required",
-        description: "Enter the phone number or confirmation code used to pay.",
-        variant: "destructive"
-      });
-      setIsProcessing(false);
-      return;
+    // M-Pesa confirmation code is mandatory — it ties the sale to the
+    // Safaricom statement and can only be used once.
+    if (paymentMethod === 'mpesa') {
+      try {
+        validateMpesaReference(mpesaReference);
+      } catch (err) {
+        toast({
+          title: "M-Pesa confirmation code required",
+          description: err instanceof Error ? err.message : 'Enter the 10-character code from the M-Pesa SMS.',
+          variant: "destructive"
+        });
+        setIsProcessing(false);
+        return;
+      }
     }
 
     const totalSnapshot = cartTotal;
@@ -172,19 +293,18 @@ export const POSInterface = () => {
       }
     }
 
-    const error = await completeSale(paymentMethod, paymentMethod === 'mpesa' ? mpesaReference.trim() : undefined);
-    if (error) {
+    const saleId = await completeSale(paymentMethod, paymentMethod === 'mpesa' ? mpesaReference.trim() : undefined);
+    if (!saleId) {
       toast({
         title: "Sale Failed",
-        description: error,
+        description: "Could not complete the sale. Check stock levels and try again.",
         variant: "destructive"
       });
       setIsProcessing(false);
     } else {
-      // The store action returns only an error string, so pull the just-saved
-      // sale (newest by timestamp) for the printed receipt — it carries the
-      // sequential receipt number and canonical item rows.
-      const saved = await db.localSales.orderBy('timestamp').reverse().first();
+      // completeSale returns the canonical saleId on success — use it directly
+      // instead of guessing the newest sale (which could belong to another till).
+      const saved = await db.localSales.get(saleId);
       if (saved) setLastSale(saved);
       toast({
         title: "Sale Completed",
@@ -192,6 +312,10 @@ export const POSInterface = () => {
       });
       setPaymentMethod('cash');
       setMpesaReference('');
+      setMpesaPhone('');
+      setMpesaCheckoutId(null);
+      setMpesaStatus('idle');
+      setMpesaStatusText(null);
       setIsProcessing(false);
     }
   };
@@ -437,17 +561,80 @@ export const POSInterface = () => {
                 </div>
               </div>
 
-              {/* M-Pesa reference (required for mpesa sales) */}
+              {/* M-Pesa: optional Daraja STK push + mandatory confirmation code */}
               {paymentMethod === 'mpesa' && (
-                <div>
-                  <label className="text-sm font-medium">M-Pesa Reference</label>
-                  <Input
-                    value={mpesaReference}
-                    onChange={(e) => setMpesaReference(e.target.value)}
-                    placeholder="Phone number or confirmation code"
-                    maxLength={32}
-                    className="mt-2"
-                  />
+                <div className="space-y-3">
+                  {mpesaServiceReady && (
+                    <div className="rounded-md border p-3 space-y-2">
+                      <p className="text-sm font-medium">Send M-Pesa request to customer</p>
+                      <p className="text-xs text-muted-foreground">
+                        Safaricom sends a PIN prompt to this phone. When the customer pays, the confirmation code fills in below.
+                      </p>
+                      <div className="flex gap-2">
+                        <Input
+                          value={mpesaPhone}
+                          onChange={(e) => setMpesaPhone(e.target.value)}
+                          placeholder="Customer phone, e.g. 0712345678"
+                          inputMode="tel"
+                          maxLength={16}
+                          disabled={mpesaStatus === 'sending' || mpesaStatus === 'pending'}
+                        />
+                        <Button
+                          type="button"
+                          variant="outline"
+                          onClick={sendMpesaRequest}
+                          disabled={mpesaStatus === 'sending' || mpesaStatus === 'pending' || mpesaPhone.trim().length === 0}
+                        >
+                          {mpesaStatus === 'sending' ? 'Sending…' : 'Send request'}
+                        </Button>
+                      </div>
+                      {mpesaStatus === 'pending' && (
+                        <div className="flex items-center justify-between gap-2 text-xs">
+                          <span className="flex items-center gap-1 text-amber-700">
+                            <Loader2 className="h-3 w-3 animate-spin" />
+                            {mpesaStatusText || 'Waiting for customer to enter PIN…'}
+                          </span>
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="ghost"
+                            onClick={() => {
+                              setMpesaCheckoutId(null);
+                              setMpesaStatus('idle');
+                              setMpesaStatusText('Stopped waiting. Enter the SMS code manually when paid.');
+                            }}
+                          >
+                            Stop waiting
+                          </Button>
+                        </div>
+                      )}
+                      {mpesaStatus === 'success' && (
+                        <p className="text-xs text-success flex items-center gap-1">
+                          <CheckCircle2 className="h-3 w-3" />
+                          {mpesaStatusText}
+                        </p>
+                      )}
+                      {mpesaStatus === 'failed' && mpesaStatusText && (
+                        <p className="text-xs text-destructive flex items-center gap-1">
+                          <XCircle className="h-3 w-3" />
+                          {mpesaStatusText}
+                        </p>
+                      )}
+                    </div>
+                  )}
+                  <div>
+                    <label className="text-sm font-medium">M-Pesa confirmation code</label>
+                    <Input
+                      value={mpesaReference}
+                      onChange={(e) => setMpesaReference(e.target.value)}
+                      placeholder="10-character code from SMS, e.g. QGH7X2M9NP"
+                      maxLength={32}
+                      className="mt-2"
+                    />
+                    <p className="text-xs text-muted-foreground mt-1">
+                      Must be the code from the M-Pesa SMS — not a phone number. Each code can be used once.
+                    </p>
+                  </div>
                 </div>
               )}
 
@@ -464,8 +651,17 @@ export const POSInterface = () => {
               </div>
 
               {/* Checkout Button */}
-              <Button onClick={processSale} disabled={isProcessing} className="w-full" size="lg">
-                {isProcessing ? 'Processing...' : `Complete Sale - ${formatCurrency(cartTotal)}`}
+              <Button
+                onClick={processSale}
+                disabled={isProcessing || (paymentMethod === 'mpesa' && (mpesaStatus === 'sending' || mpesaStatus === 'pending'))}
+                className="w-full"
+                size="lg"
+              >
+                {isProcessing
+                  ? 'Processing...'
+                  : paymentMethod === 'mpesa' && mpesaStatus === 'pending'
+                    ? 'Waiting for M-Pesa…'
+                    : `Complete Sale - ${formatCurrency(cartTotal)}`}
               </Button>
             </>
           )}

@@ -44,10 +44,17 @@ jobs:
         run: npm ci
 
       - name: Typecheck
-        run: npx tsc --noEmit
+        run: npx tsc --noEmit -p tsconfig.app.json
 
       - name: Lint (errors fail the build)
         run: npm run lint
+
+      - name: Validate compose file
+        run: docker compose config -q
+        env:
+          POSTGRES_PASSWORD: ci
+          ADMIN_TOKEN: ci
+          BACKUP_TOKEN: ci
 
       - name: Unit tests
         run: npx vitest run

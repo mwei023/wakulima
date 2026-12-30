@@ -10,8 +10,9 @@ import {
   createBackupPayload,
   MAX_BACKUPS,
 } from './backup';
-import { db, seedLocal, processLocalSale, nextSeq, RECEIPT_SEQ_KEY } from './db';
+import { db, processLocalSale, nextSeq, RECEIPT_SEQ_KEY } from './db';
 import { STORE_ID } from './backend';
+import { seedTestFixtures } from '@/test/fixtures';
 
 beforeEach(async () => {
   await db.transaction('rw', [db.localProducts, db.localCustomers, db.localSales, db.localReturns, db.localAudit], async () => {
@@ -23,7 +24,7 @@ beforeEach(async () => {
   });
   await backupDb.snapshots.clear();
   localStorage.clear();
-  await seedLocal();
+  await seedTestFixtures();
 });
 
 describe('rolling backups', () => {
@@ -43,7 +44,7 @@ describe('rolling backups', () => {
 
     const payload = await getBackup(latest!.id);
     expect(payload).not.toBeNull();
-    expect(payload!.schema_version).toBe(3);
+    expect(payload!.schema_version).toBe(4);
     expect(payload!.products.length).toBeGreaterThan(0);
     expect(payload!.customers.length).toBeGreaterThan(0);
   });
@@ -142,7 +143,7 @@ describe('rolling backups', () => {
     expect(counterAtBackup).toBe(3);
 
     const payload = await createBackupPayload();
-    expect(payload.schema_version).toBe(3);
+    expect(payload.schema_version).toBe(4);
     expect(payload.meta).toBeDefined();
     expect(payload.meta!.find(m => m.key === RECEIPT_SEQ_KEY)?.value).toBe(3);
 

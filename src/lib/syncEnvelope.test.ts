@@ -1,7 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   db,
-  seedLocal,
   createSyncedRecord,
   processLocalSale,
   createLocalReturn,
@@ -18,6 +17,7 @@ import {
   SYNC_PULL_SEQ_KEY,
 } from '@/lib/db';
 import { STORE_ID } from '@/lib/backend';
+import { seedTestFixtures } from '@/test/fixtures';
 import { configureSync, applyPullPage, pushOnce } from '@/lib/sync-client';
 
 const REMOTE_DEVICE = '11111111-2222-3333-4444-555555555555';
@@ -44,7 +44,7 @@ async function clearAll() {
 
 beforeEach(async () => {
   await clearAll();
-  await seedLocal();
+  await seedTestFixtures();
 });
 
 describe('v7 envelope: seeds and writes', () => {
@@ -52,7 +52,11 @@ describe('v7 envelope: seeds and writes', () => {
     const products = await db.localProducts.toArray();
     const customers = await db.localCustomers.toArray();
     expect(products.every(p => typeof p.device_seq === 'number' && p.device_seq > 0 && !!p.device_id)).toBe(true);
-    expect(customers.every(c => typeof c.device_seq === 'number' && typeof c.updated_at === 'string')).toBe(true);
+    // Every SYNCED row has a monotonic per-device envelope. The walk-in
+    // pseudo-customer is local-only (never stamped, never queued) — walk-in
+    // sales sync with customer_id null.
+    const syncedCustomers = customers.filter(c => c.id !== 'walk-in');
+    expect(syncedCustomers.every(c => typeof c.device_seq === 'number' && typeof c.updated_at === 'string')).toBe(true);
     const seqs = products.map(p => p.device_seq!).sort((a, b) => a - b);
     expect(new Set(seqs).size).toBe(seqs.length);
     // Opening stock folded in from the seed (opening == current, no legacy corpus).
@@ -83,6 +87,37 @@ describe('v7 envelope: seeds and writes', () => {
     for (const col of ['id', 'sale_id', 'product_id', 'product_name', 'quantity', 'unit_price', 'total_line', 'item_seq']) {
       expect(col in itemWire).toBe(true);
     }
+  });
+
+  it('seeds UUID ids and never queues the walk-in pseudo-customer', async () => {
+    const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+    // Every seeded id that can appear on the wire is a UUID — the server's
+    // uuid columns reject legacy numeric ids ('1'..'7') outright.
+    for (const p of await db.localProducts.toArray()) expect(uuid.test(p.id)).toBe(true);
+    for (const c of (await db.localCustomers.toArray()).filter(c => c.id !== 'walk-in')) {
+      expect(uuid.test(c.id)).toBe(true);
+    }
+    // The walk-in row is seeded locally (the POS default selection and the
+    // credit-sale gate key off it) but never enters the outbox.
+    expect(await db.localCustomers.get('walk-in')).toBeDefined();
+    const outbox = await db.localOutbox.toArray();
+    expect(outbox.some(e => (e.record as { id?: string }).id === 'walk-in')).toBe(false);
+    expect(outbox.every(e => uuid.test(String((e.record as { id?: string }).id)))).toBe(true);
+  });
+
+  it('stores walk-in sales with customer_id null and wires null sale_items product_ids', async () => {
+    const product = (await db.localProducts.toArray())[0];
+    const saleId = await processLocalSale(
+      STORE_ID, 'walk-in', 'cash',
+      [{ product_id: product.id, product_name: product.name, quantity: 1, unit_price: product.selling_price, total_line: product.selling_price }],
+      product.selling_price,
+    );
+    // Stored sale: no walk-in sentinel in the FK (mirrors the server contract,
+    // sales.customer_id uuid — null = walk-in).
+    expect((await db.localSales.get(saleId))!.customer_id).toBeNull();
+    const entry = (await db.localOutbox.toArray()).find(e => e.table === 'sales')!;
+    expect((entry.record as { customer_id: string | null }).customer_id).toBeNull();
+    expect((entry.children!.records[0] as { product_id: string }).product_id).toBe(product.id);
   });
 
   it('credits a payment event and moves the balance down', async () => {
@@ -127,7 +162,7 @@ describe('v7 envelope: events reproduce the materialized state', () => {
 
     // The corpus backend agrees, minus the void adjustment event.
     const adjustments = await db.localAdjustments.toArray();
-    expect(adjustments.some(a => a.reason === 'void' && a.delta === 3)).toBe(true);
+    expect(adjustments.some(a => a.reason === 'other' && a.delta === 3)).toBe(true);
 
     const recompute = await recomputeDerivedState();
     expect((await db.localProducts.get(product.id))!.stock_quantity).toBe(stockBefore);
@@ -244,7 +279,7 @@ describe('pull apply: LWW and tombstones (ADR-002 §3, §6)', () => {
         },
         {
           seq: 2, table: 'sale_items',
-          record: { id: itemId, sale_id: saleId, product_id: '1', product_name: 'Dairy Meal 70kg', quantity: 1, unit_price: 12345, total_line: 12345, item_seq: 1, device_id: REMOTE_DEVICE },
+          record: { id: itemId, sale_id: saleId, product_id: '28ca4231-629c-446d-9dc0-d75b869cc784', product_name: 'Dairy Meal 70kg', quantity: 1, unit_price: 12345, total_line: 12345, item_seq: 1, device_id: REMOTE_DEVICE },
         },
       ],
       0, 2,

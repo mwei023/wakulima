@@ -20,24 +20,30 @@ import * as XLSX from 'xlsx';
 import jsPDF from 'jspdf';
 
 export const AdvancedReports = () => {
-  const { sales, customers, products } = useStore();
+  const { sales, customers, products, returns } = useStore();
   const [dateRange, setDateRange] = useState<DateRange | undefined>();
   const [selectedReport, setSelectedReport] = useState('overview');
 
-  // Filter data by date range
+  // Filter data by date range. The end date is inclusive through 23:59:59.999
+  // so same-day sales are not dropped by a midnight cutoff.
   const getFilteredSales = () => {
     if (!dateRange?.from) return sales;
     
+    const fromDate = dateRange.from;
+    const toDate = new Date(dateRange.to || dateRange.from);
+    toDate.setHours(23, 59, 59, 999);
+    
     return sales.filter(sale => {
       const saleDate = new Date(sale.timestamp);
-      const fromDate = dateRange.from!;
-      const toDate = dateRange.to || dateRange.from!;
-      
       return saleDate >= fromDate && saleDate <= toDate;
     });
   };
 
   const filteredSales = activeSales(getFilteredSales());
+
+  // Completed returns reduce revenue: a refunded sale should not count 100%.
+  const completedReturns = returns.filter(r => r.status === 'completed');
+  const totalRefunded = completedReturns.reduce((sum, r) => sum + r.refund_amount, 0);
 
   // Advanced Analytics
   const getDailySalesData = () => {
@@ -59,14 +65,15 @@ export const AdvancedReports = () => {
       dailyData[date].transactions += 1;
     });
     
+    // Sort by ISO date string (chronological), then convert for display.
     return Object.entries(dailyData)
+      .sort(([a], [b]) => a.localeCompare(b))
       .map(([date, data]) => ({
         date: new Date(date).toLocaleDateString(),
         sales: data.sales,
         profit: data.profit,
         transactions: data.transactions
-      }))
-      .sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime());
+      }));
   };
 
   const getPaymentMethodData = () => {
@@ -164,7 +171,7 @@ export const AdvancedReports = () => {
   const generatePDFReport = () => {
     const doc = new jsPDF();
     const dailyData = getDailySalesData();
-    const totalSales = filteredSales.reduce((sum, sale) => sum + sale.total_amount, 0);
+    const totalSales = filteredSales.reduce((sum, sale) => sum + sale.total_amount, 0) - totalRefunded;
     const totalProfit = filteredSales.reduce((sum, sale) => {
       return sum + sale.items.reduce((itemSum, item) => {
         const product = products.find(p => p.id === item.product_id);
@@ -188,7 +195,8 @@ export const AdvancedReports = () => {
     doc.text(`Total Sales: ${formatCurrency(totalSales)}`, 20, 80);
     doc.text(`Total Profit: ${formatCurrency(totalProfit)}`, 20, 90);
     doc.text(`Total Transactions: ${filteredSales.length}`, 20, 100);
-    doc.text(`Profit Margin: ${totalSales > 0 ? ((totalProfit / totalSales) * 100).toFixed(1) : 0}%`, 20, 110);
+    doc.text(`Refunds: ${formatCurrency(totalRefunded)}`, 20, 115);
+    doc.text(`Profit Margin: ${totalSales > 0 ? ((totalProfit / totalSales) * 100).toFixed(1) : 0}%`, 20, 130);
     
     // Save
     doc.save(`business_report_${new Date().toISOString().split('T')[0]}.pdf`);
@@ -228,7 +236,7 @@ export const AdvancedReports = () => {
           </CardHeader>
           <CardContent>
             <div className="text-2xl font-bold">
-              {formatCurrency(filteredSales.reduce((sum, sale) => sum + sale.total_amount, 0))}
+              {formatCurrency(filteredSales.reduce((sum, sale) => sum + sale.total_amount, 0) - totalRefunded)}
             </div>
             <p className="text-xs text-muted-foreground">
               {filteredSales.length} transactions
@@ -261,7 +269,7 @@ export const AdvancedReports = () => {
               {customers.filter(c => c.id !== 'walk-in').length}
             </div>
             <p className="text-xs text-muted-foreground">
-              {topCustomers.length} repeat customers
+              {topCustomers.filter(c => c.transactions > 1).length} repeat customers
             </p>
           </CardContent>
         </Card>
@@ -302,7 +310,7 @@ export const AdvancedReports = () => {
                   <AreaChart data={dailyData}>
                     <CartesianGrid strokeDasharray="3 3" />
                     <XAxis dataKey="date" />
-                    <YAxis />
+                    <YAxis tickFormatter={(value) => formatCurrency(value)} />
                     <Tooltip formatter={(value) => formatCurrency(Number(value))} />
                     <Area type="monotone" dataKey="sales" stroke="#10b981" fill="#10b981" fillOpacity={0.6} />
                   </AreaChart>
@@ -357,7 +365,7 @@ export const AdvancedReports = () => {
                   <LineChart data={dailyData}>
                     <CartesianGrid strokeDasharray="3 3" />
                     <XAxis dataKey="date" />
-                    <YAxis />
+                    <YAxis tickFormatter={(value) => formatCurrency(value)} />
                     <Tooltip formatter={(value) => formatCurrency(Number(value))} />
                     <Line type="monotone" dataKey="sales" stroke="#3b82f6" strokeWidth={2} />
                     <Line type="monotone" dataKey="profit" stroke="#10b981" strokeWidth={2} />
@@ -375,7 +383,7 @@ export const AdvancedReports = () => {
                   <BarChart data={categoryData}>
                     <CartesianGrid strokeDasharray="3 3" />
                     <XAxis dataKey="category" />
-                    <YAxis />
+                    <YAxis tickFormatter={(value) => formatCurrency(value)} />
                     <Tooltip formatter={(value) => formatCurrency(Number(value))} />
                     <Bar dataKey="sales" fill="#10b981" />
                   </BarChart>
@@ -426,7 +434,15 @@ export const AdvancedReports = () => {
             <CardHeader className="flex flex-row items-center justify-between">
               <CardTitle>Top Customers by Revenue</CardTitle>
               <Button 
-                onClick={() => exportToExcel(topCustomers, 'top_customers')}
+                onClick={() => {
+                  const flat = topCustomers.map(c => ({
+                    customer: c.customer.name,
+                    phone: c.customer.phone,
+                    sales: formatCurrency(c.sales),
+                    transactions: c.transactions,
+                  }));
+                  exportToExcel(flat, 'top_customers');
+                }}
                 size="sm" 
                 variant="outline"
               >

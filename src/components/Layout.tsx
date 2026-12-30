@@ -27,18 +27,22 @@ import {
   User,
   RotateCcw,
   ReceiptText,
-  Shield
+  Shield,
+  Plus,
+  Clock,
+  FileText
 } from 'lucide-react';
 import { POSInterface } from '@/components/POS/POSInterface';
 import { InventoryView } from '@/components/Inventory/InventoryView';
 import { CustomersView } from '@/components/Customers/CustomersView';
-const OrdersView = lazy(() => import('@/components/Orders/OrdersView').then(m => ({ default: m.OrdersView })));
 const AdvancedReports = lazy(() => import('@/components/Reports/AdvancedReports').then(m => ({ default: m.AdvancedReports })));
-const SupplierManager = lazy(() => import('@/components/Inventory/SupplierManager').then(m => ({ default: m.SupplierManager })));
+const StockReceiving = lazy(() => import('@/components/Inventory/StockReceiving').then(m => ({ default: m.StockReceiving })));
 const BackupManager = lazy(() => import('@/components/DataExport/BackupManager').then(m => ({ default: m.BackupManager })));
 const Settings = lazy(() => import('@/components/Settings/Settings').then(m => ({ default: m.Settings })));
 const ReturnsRefunds = lazy(() => import('@/components/Operations/ReturnsRefunds').then(m => ({ default: m.ReturnsRefunds })));
 const SalesHistory = lazy(() => import('@/components/Operations/SalesHistory').then(m => ({ default: m.SalesHistory })));
+const Shifts = lazy(() => import('@/components/Operations/Shifts').then(m => ({ default: m.Shifts })));
+const ReceiptLookup = lazy(() => import('@/components/Operations/ReceiptLookup').then(m => ({ default: m.ReceiptLookup })));
 const AuditLog = lazy(() => import('@/components/Admin/AuditLog').then(m => ({ default: m.AuditLog })));
 
 export const Layout = () => {
@@ -88,6 +92,7 @@ export const Layout = () => {
               <Button 
                 variant="ghost" 
                 size="sm" 
+                aria-label="Sign out"
                 onClick={handleSignOut}
                 className="text-muted-foreground hover:text-foreground"
               >
@@ -285,6 +290,12 @@ export const Layout = () => {
               <Package className="h-4 w-4" />
               <span className="hidden sm:inline">Inventory</span>
             </TabsTrigger>
+            {isAdmin && (
+              <TabsTrigger value="receiving" className="flex items-center gap-2">
+                <Plus className="h-4 w-4" />
+                <span className="hidden sm:inline">Receiving</span>
+              </TabsTrigger>
+            )}
             <TabsTrigger value="customers" className="flex items-center gap-2">
               <Users className="h-4 w-4" />
               <span className="hidden sm:inline">Customers</span>
@@ -300,14 +311,20 @@ export const Layout = () => {
               </TabsTrigger>
             )}
             {isAdmin && (
+              <TabsTrigger value="shifts" className="flex items-center gap-2">
+                <Clock className="h-4 w-4" />
+                <span className="hidden sm:inline">Shifts</span>
+              </TabsTrigger>
+            )}
+            <TabsTrigger value="receipts" className="flex items-center gap-2">
+              <FileText className="h-4 w-4" />
+              <span className="hidden sm:inline">Receipts</span>
+            </TabsTrigger>
+            {isAdmin && (
               <>
-                <TabsTrigger value="suppliers" className="flex items-center gap-2">
-                  <Truck className="h-4 w-4" />
-                  <span className="hidden sm:inline">Suppliers</span>
-                </TabsTrigger>
-                <TabsTrigger value="orders" className="flex items-center gap-2">
-                  <MessageSquare className="h-4 w-4" />
-                  <span className="hidden sm:inline">Orders</span>
+                <TabsTrigger value="receiving" className="flex items-center gap-2">
+                  <Plus className="h-4 w-4" />
+                  <span className="hidden sm:inline">Receiving</span>
                 </TabsTrigger>
                 <TabsTrigger value="reports" className="flex items-center gap-2">
                   <BarChart3 className="h-4 w-4" />
@@ -337,20 +354,16 @@ export const Layout = () => {
             <InventoryView />
           </TabsContent>
           
-          <TabsContent value="suppliers" className="mt-6">
-            <Suspense fallback={<div className="p-8 text-center">Loading...</div>}>
-              <SupplierManager />
-            </Suspense>
-          </TabsContent>
+          {isAdmin && (
+            <TabsContent value="receiving" className="mt-6">
+              <Suspense fallback={<div className="p-8 text-center">Loading...</div>}>
+                <StockReceiving />
+              </Suspense>
+            </TabsContent>
+          )}
           
           <TabsContent value="customers" className="mt-6">
             <CustomersView />
-          </TabsContent>
-          
-          <TabsContent value="orders" className="mt-6">
-            <Suspense fallback={<div className="p-8 text-center">Loading...</div>}>
-              <OrdersView />
-            </Suspense>
           </TabsContent>
           
           <TabsContent value="reports" className="mt-6">
@@ -384,6 +397,18 @@ export const Layout = () => {
               </Suspense>
             </TabsContent>
           )}
+          {isAdmin && (
+            <TabsContent value="shifts" className="mt-6">
+              <Suspense fallback={<div className="p-8 text-center">Loading...</div>}>
+                <Shifts />
+              </Suspense>
+            </TabsContent>
+          )}
+          <TabsContent value="receipts" className="mt-6">
+            <Suspense fallback={<div className="p-8 text-center">Loading...</div>}>
+              <ReceiptLookup />
+            </Suspense>
+          </TabsContent>
           
           <TabsContent value="audit" className="mt-6">
             <Suspense fallback={<div className="p-8 text-center">Loading...</div>}>

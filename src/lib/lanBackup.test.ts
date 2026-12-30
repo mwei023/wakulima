@@ -6,9 +6,21 @@ import {
   pushToLanReceiver,
   runLanPushIfDue,
   getLastLanPush,
+  fetchLatestLanSnapshot,
   LAN_URL_KEY,
   LAN_TOKEN_KEY,
 } from './lanBackup';
+
+const validPayload = {
+  schema_version: 3,
+  created_at: '2026-11-07T10:00:00.000Z',
+  products: [],
+  customers: [],
+  sales: [],
+  returns: [],
+  audit: [],
+  meta: [{ key: 'receipt_seq', value: 7 }],
+};
 
 beforeEach(() => {
   localStorage.clear();
@@ -51,7 +63,7 @@ describe('pushToLanReceiver', () => {
     expect(headers['x-backup-token']).toBe('tok');
 
     const body = JSON.parse(init.body as string);
-    expect(body.schema_version).toBe(3);
+    expect(body.schema_version).toBe(4);
     expect(Array.isArray(body.products)).toBe(true);
     expect(getLastLanPush()).toMatchObject({ success: true });
     // The LAN push counts as an off-device backup: the 7-day nag must honor it.
@@ -71,6 +83,67 @@ describe('pushToLanReceiver', () => {
     vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('receiver is off')));
     const result = await pushToLanReceiver();
     expect(result).toMatchObject({ status: 'failed', error: 'receiver is off' });
+  });
+});
+
+describe('fetchLatestLanSnapshot', () => {
+  it('refuses to guess a receiver when none is configured', async () => {
+    await expect(fetchLatestLanSnapshot()).rejects.toThrow(/No backup receiver URL/);
+  });
+
+  it('reads /latest with the token and reports the snapshot counts', async () => {
+    setLanBackupConfig('http://192.168.1.10:8787', 'tok');
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: () => Promise.resolve(validPayload),
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const snapshot = await fetchLatestLanSnapshot();
+    expect(snapshot.createdAt).toBe(validPayload.created_at);
+    expect(snapshot.counts).toEqual({ products: 0, customers: 0, sales: 0, returns: 0, audit: 0 });
+    expect(snapshot.payload.meta).toEqual([{ key: 'receipt_seq', value: 7 }]);
+
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(url).toBe('http://192.168.1.10:8787/latest');
+    expect((init.headers as Record<string, string>)['x-backup-token']).toBe('tok');
+  });
+
+  it('explains a rejected token instead of showing a bare 401', async () => {
+    setLanBackupConfig('http://192.168.1.10:8787', 'wrong');
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
+      ok: false,
+      status: 401,
+      json: () => Promise.resolve({ ok: false, error: 'Bad or missing x-backup-token' }),
+    }));
+    await expect(fetchLatestLanSnapshot()).rejects.toThrow(/token was rejected/);
+  });
+
+  it('surfaces the receiver\'s own error (e.g. nothing stored yet)', async () => {
+    setLanBackupConfig('http://192.168.1.10:8787', 'tok');
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
+      ok: false,
+      status: 404,
+      json: () => Promise.resolve({ ok: false, error: 'No backup stored yet' }),
+    }));
+    await expect(fetchLatestLanSnapshot()).rejects.toThrow('No backup stored yet');
+  });
+
+  it('rejects a body that is not a valid backup before restore can touch the DB', async () => {
+    setLanBackupConfig('http://192.168.1.10:8787', 'tok');
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: () => Promise.resolve({ schema_version: 3, created_at: 'x', products: 'nope' }),
+    }));
+    await expect(fetchLatestLanSnapshot()).rejects.toThrow(/did not return a valid backup/);
+  });
+
+  it('reports an unreachable receiver with the network reason', async () => {
+    setLanBackupConfig('http://192.168.1.10:8787', 'tok');
+    vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('receiver is off')));
+    await expect(fetchLatestLanSnapshot()).rejects.toThrow(/Could not reach the backup computer \(receiver is off\)/);
   });
 });
 

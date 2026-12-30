@@ -14,6 +14,7 @@ import {
   ShieldCheck
 } from 'lucide-react';
 import { CategoryManager } from './CategoryManager';
+import { UserManager } from './UserManager';
 import { toast } from '@/hooks/use-toast';
 import { formatCurrency, activeSales, centsToKes } from '@/lib/utils';
 import { getStorageStatus, formatBytes, StorageStatus as StorageStatusInfo } from '@/lib/storage';
@@ -32,6 +33,12 @@ import {
   subscribeSyncStatus,
   runSyncNow,
 } from '@/lib/sync-client';
+import {
+  getMpesaConfig,
+  configureMpesa,
+  clearMpesaConfig,
+  isMpesaConfigured,
+} from '@/lib/mpesaClient';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import type { BadgeProps } from '@/components/ui/badge';
@@ -48,6 +55,10 @@ export const Settings = () => {
   const [syncToken, setSyncToken] = useState('');
   const [syncStatus, setSyncStatus] = useState(getSyncStatus());
   const [syncMsg, setSyncMsg] = useState<string | null>(null);
+  const [mpesaUrl, setMpesaUrl] = useState('');
+  const [mpesaToken, setMpesaToken] = useState('');
+  const [mpesaConfigured, setMpesaConfigured] = useState(false);
+  const [mpesaMsg, setMpesaMsg] = useState<string | null>(null);
 
   useEffect(() => {
     const cfg = getSyncConfig();
@@ -64,6 +75,10 @@ export const Settings = () => {
     setLanUrl(cfg.url);
     setLanToken(cfg.token);
     setLanLast(getLastLanPush()?.at ?? null);
+    const mpesa = getMpesaConfig();
+    setMpesaUrl(mpesa.url);
+    setMpesaToken(mpesa.token);
+    setMpesaConfigured(isMpesaConfigured());
   }, []);
 
   const handleExportData = () => {
@@ -199,6 +214,14 @@ export const Settings = () => {
             {syncStatus.state === 'error' && syncStatus.lastError && (
               <p className="text-xs text-destructive mb-2">{syncStatus.lastError}</p>
             )}
+            {syncStatus.deadLettered > 0 && (
+              <p className="text-xs text-amber-600 mb-2">
+                {syncStatus.deadLettered} record{syncStatus.deadLettered === 1 ? '' : 's'} were refused by the sync
+                server and quarantined so they could not block later sales. They are listed under{' '}
+                <code>wakulima-sync-dead-letter</code> in this browser's storage — keep a backup and fix the cause
+                (usually a wrong clock or a value the server rejects) before re-entering them.
+              </p>
+            )}
             <p className="text-sm text-muted-foreground mb-2">
               Converges stock, credit ledgers, and history across every till on
               this shop's LAN. Selling never waits on it. Configure the URL
@@ -290,7 +313,8 @@ export const Settings = () => {
             </div>
             <p className="text-sm text-muted-foreground mb-2">
               Pushes a full snapshot to the backup computer on this shop's router.
-              Works with zero internet. Run the receiver there: <code>node server/backup-server.mjs</code>
+              Works with zero internet. Run the receiver there: <code>node server/backup-server.mjs</code>.
+              To pull a snapshot back on a replaced till, use Data Export &amp; Backup → Restore from the Backup Computer.
             </p>
             <div className="grid gap-2 sm:grid-cols-2 mb-2">
               <div>
@@ -354,8 +378,91 @@ export const Settings = () => {
               </Button>
             </div>
           </div>
+
+          {/* M-Pesa Daraja bridge (STK push) */}
+          <Separator />
+          <div>
+            <div className="flex items-center justify-between mb-2">
+              <span className="font-medium">M-Pesa Daraja (STK push)</span>
+              <Badge variant={mpesaConfigured ? 'success' : 'secondary'}>
+                {mpesaConfigured ? 'configured' : 'manual code only'}
+              </Badge>
+            </div>
+            <p className="text-sm text-muted-foreground mb-2">
+              Optional. Lets the POS send a Safaricom payment prompt (STK push) to the customer's phone and fill in the
+              confirmation code automatically. Run the bridge on the shop machine or a VPS with a public HTTPS callback
+              URL: <code>node server/mpesa/daraja-server.mjs</code>. If it is not configured or the internet is down,
+              the cashier enters the 10-character code from the M-Pesa SMS manually.
+            </p>
+            <div className="grid gap-2 sm:grid-cols-2 mb-2">
+              <div>
+                <Label htmlFor="mpesa-url" className="text-xs text-muted-foreground">Bridge URL</Label>
+                <Input
+                  id="mpesa-url"
+                  placeholder="http://192.168.1.10:8789"
+                  value={mpesaUrl}
+                  onChange={e => setMpesaUrl(e.target.value)}
+                />
+              </div>
+              <div>
+                <Label htmlFor="mpesa-token" className="text-xs text-muted-foreground">API token (MPESA_API_TOKEN)</Label>
+                <Input
+                  id="mpesa-token"
+                  type="password"
+                  placeholder="shared with the bridge server"
+                  value={mpesaToken}
+                  onChange={e => setMpesaToken(e.target.value)}
+                />
+              </div>
+            </div>
+            {mpesaMsg && <p className="text-xs mb-2 text-muted-foreground">{mpesaMsg}</p>}
+            <div className="flex gap-2">
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() => {
+                  try {
+                    if (!mpesaUrl.trim() || !mpesaToken.trim()) {
+                      setMpesaMsg('Both bridge URL and API token are required');
+                      return;
+                    }
+                    configureMpesa(mpesaUrl, mpesaToken);
+                    setMpesaConfigured(true);
+                    setMpesaMsg('Saved. Reload the POS tab to see the Send M-Pesa request box.');
+                    toast({ title: 'M-Pesa service configured', description: 'This till can now send STK push requests' });
+                  } catch (err) {
+                    setMpesaMsg(err instanceof Error ? err.message : 'Could not save M-Pesa settings');
+                  }
+                }}
+              >
+                Save
+              </Button>
+              <Button
+                size="sm"
+                variant="ghost"
+                onClick={() => {
+                  try {
+                    clearMpesaConfig();
+                    setMpesaUrl('');
+                    setMpesaToken('');
+                    setMpesaConfigured(false);
+                    setMpesaMsg('Disabled — cashiers will enter M-Pesa codes manually');
+                  } catch (err) {
+                    setMpesaMsg(err instanceof Error ? err.message : 'Could not disable M-Pesa service');
+                  }
+                }}
+              >
+                Disable
+              </Button>
+            </div>
+          </div>
         </CardContent>
       </Card>
+
+      <Separator />
+
+      {/* Local till users & PINs */}
+      <UserManager />
 
       <Separator />
 
@@ -386,8 +493,16 @@ export const Settings = () => {
             <span>Install as App:</span>
             <Button size="sm" variant="outline" onClick={() => {
               // VitePWA (autoUpdate) registers the service worker in production
-              // builds; there is no hand-rolled /sw.js anymore.
-              if ('serviceWorker' in navigator && navigator.serviceWorker.controller) {
+              // builds; there is no hand-rolled /sw.js anymore. Service workers
+              // are also secure-context only, so a production build served over
+              // http on a LAN address can never install either.
+              if (!window.isSecureContext) {
+                toast({
+                  title: "Install needs https",
+                  description: "Service workers only run on https:// or localhost — over http on a LAN address the app can't be installed or cached for offline use",
+                  variant: "destructive"
+                });
+              } else if ('serviceWorker' in navigator && navigator.serviceWorker.controller) {
                 toast({
                   title: "App Ready",
                   description: "You can now install this app on your device from your browser menu",

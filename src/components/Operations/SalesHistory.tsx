@@ -68,18 +68,22 @@ export function SalesHistory() {
       setInlineError('Give a short reason (at least 10 characters) — it is written to the audit log.');
       return;
     }
-    startTransition(async () => {
-      const error = await voidSale(voidTarget, trimmed);
-      if (error) {
-        setInlineError(error);
-        return;
-      }
-      setVoidTarget(null);
-      setReason('');
-      toast({
-        title: 'Sale voided',
-        description: 'Stock restocked and totals updated.',
-      });
+    // React's transition callback must return void, so the async work is
+    // started inside it rather than being the callback itself.
+    startTransition(() => {
+      void (async () => {
+        const error = await voidSale(voidTarget, trimmed);
+        if (error) {
+          setInlineError(error);
+          return;
+        }
+        setVoidTarget(null);
+        setReason('');
+        toast({
+          title: 'Sale voided',
+          description: 'Stock restocked and totals updated.',
+        });
+      })();
     });
   };
 

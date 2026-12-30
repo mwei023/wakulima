@@ -1,0 +1,29 @@
+# Cloud/VPS override for docker-compose.yml.
+#
+# The base compose file publishes 8787-8789 on all interfaces on purpose: a
+# single-PC LAN shop lets other tills reach the sync API and backup receiver by
+# the PC's LAN address. On a cloud VPS those raw HTTP ports must NOT be public
+# (Docker's published ports bypass ufw, and the browser needs HTTPS anyway).
+#
+# With this override only Caddy is reachable from outside (80/443). The three
+# APIs bind to 127.0.0.1, so you can still probe them from the server itself,
+# and Caddy reaches them over the internal compose network.
+#
+# Usage:
+#   docker compose -f docker-compose.yml -f deploy/docker-compose.vps.yml up -d --build
+
+services:
+  postgres:
+    ports: !override []
+
+  sync-api:
+    ports: !override
+      - "127.0.0.1:8788:8788"
+
+  backup-receiver:
+    ports: !override
+      - "127.0.0.1:8787:8787"
+
+  mpesa-daraja:
+    ports: !override
+      - "127.0.0.1:8789:8789"

@@ -1,7 +1,8 @@
 import { describe, it, expect, beforeEach } from 'vitest';
 import fc from 'fast-check';
-import { db, seedLocal, processLocalSale, createLocalReturn } from '@/lib/db';
+import { db, processLocalSale, createLocalReturn } from '@/lib/db';
 import { STORE_ID } from '@/lib/backend';
+import { seedTestFixtures } from '@/test/fixtures';
 
 // The return cap + refund math is the fiddliest money logic in the codebase.
 // These properties pin it against arbitrary sequences of return attempts:
@@ -23,7 +24,7 @@ async function clearAll() {
 
 beforeEach(async () => {
   await clearAll();
-  await seedLocal();
+  await seedTestFixtures();
 });
 
 describe('return math properties', () => {

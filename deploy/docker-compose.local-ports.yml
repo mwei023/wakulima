@@ -1,0 +1,14 @@
+# Local-machine only: when port 80 is already used (for example by Apache on
+# this dev machine), map Caddy to 8088/8448 so the full stack can still run.
+# On a real VPS use ports 80/443 and do NOT include this file.
+#
+# Usage on this machine:
+#   docker compose -f docker-compose.yml -f deploy/docker-compose.vps.yml \
+#                  -f deploy/docker-compose.local-ports.yml up -d --build
+# Then open https://localhost:8448 (accept the local self-signed certificate).
+
+services:
+  caddy:
+    ports: !override
+      - "8088:80"
+      - "8448:443"

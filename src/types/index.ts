@@ -60,7 +60,7 @@ export interface StockAdjustment {
   product_id: string;
   /** Signed: +100 found, −3 spoiled. Merges exactly across tills. */
   delta: number;
-  reason: 'stocktake' | 'damage' | 'loss' | 'found' | 'other';
+  reason: 'stocktake' | 'damage' | 'loss' | 'found' | 'receipt' | 'other';
   note?: string;
   created_at: string;
   updated_at?: string;
@@ -107,6 +107,8 @@ export interface SaleItem {
   unit_price: number;
   /** Integer cents (KES × 100) — see utils.kesToCents. */
   total_line: number;
+  /** 1-based position within the sale; synced so items merge deterministically. */
+  item_seq?: number;
 }
 
 export interface PendingOrder {
@@ -115,6 +117,55 @@ export interface PendingOrder {
   assigned_customer_id: string | null;
   status: 'pending' | 'confirmed' | 'ignored';
   created_at: string;
+}
+
+export interface Shift {
+  id: string;
+  user_id: string;
+  user_name: string;
+  opened_at: string;
+  closed_at?: string | null;
+  opening_float: number; // integer cents
+  closing_cash: number | null; // integer cents (counted by cashier)
+  expected_cash: number; // integer cents (computed: float + cash sales - cash refunds)
+  variance: number | null; // integer cents (closing - expected)
+  total_sales: number; // integer cents (all methods)
+  total_cash_sales: number; // integer cents
+  total_mpesa_sales: number; // integer cents
+  total_credit_sales: number; // integer cents
+  total_refunds: number; // integer cents
+  transaction_count: number;
+  status: 'open' | 'closed';
+  notes?: string;
+  // ---- sync envelope ----
+  device_id?: string;
+  device_seq?: number;
+  deleted_at?: string | null;
+}
+
+export interface PurchaseOrder {
+  id: string;
+  supplier_name: string;
+  items: PurchaseOrderItem[];
+  status: 'pending' | 'received' | 'cancelled';
+  total_amount: number; // integer cents
+  created_at: string;
+  received_at?: string | null;
+  // ---- sync envelope ----
+  device_id?: string;
+  device_seq?: number;
+  deleted_at?: string | null;
+}
+
+export interface PurchaseOrderItem {
+  id: string;
+  product_id: string;
+  product_name: string;
+  quantity: number; // ordered quantity
+  cost_price: number; // integer cents per unit
+  total_line: number; // integer cents (quantity * cost_price)
+  received_quantity: number; // received so far
+  received_at?: string | null;
 }
 
 export interface User {

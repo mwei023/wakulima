@@ -1,12 +1,13 @@
 import { liveQuery } from 'dexie';
-import { db } from '@/lib/db';
+import { db, type LocalReturn } from '@/lib/db';
 import { useStore } from '@/store/useStore';
 import type { Product, Customer, Sale } from '@/types';
 
 /**
- * Keeps the store's products/customers/sales in lockstep with IndexedDB using
- * Dexie liveQuery. Any write — this tab, another tab, or a future sync spine —
- * re-renders every surface reading the store instead of showing stale stock.
+ * Keeps the store's products/customers/sales/returns/payments/audit in lockstep
+ * with IndexedDB using Dexie liveQuery. Any write — this tab, another tab, or a
+ * future sync spine — re-renders every surface reading the store instead of
+ * showing stale stock, balances, or returns.
  *
  * Dexie 4 propagates changes across tabs of the same origin automatically
  * (BroadcastChannel under the hood), so wiring here covers multi-tab too.
@@ -23,6 +24,7 @@ export function startLiveSync(): () => void {
   const setCustomers = (c: Customer[]) => useStore.setState({ customers: c });
   const setSales = (s: Sale[]) =>
     useStore.setState({ sales: [...s].sort((a, b) => b.timestamp.localeCompare(a.timestamp)) });
+  const setReturns = (r: LocalReturn[]) => useStore.setState({ returns: r });
 
   const subProducts = liveQuery(() => db.localProducts.toArray()).subscribe({
     next: setProducts,
@@ -36,11 +38,16 @@ export function startLiveSync(): () => void {
     next: setSales,
     error: err => console.error('liveSync sales:', err),
   });
+  const subReturns = liveQuery(() => db.localReturns.toArray()).subscribe({
+    next: setReturns,
+    error: err => console.error('liveSync returns:', err),
+  });
 
   unsubscribe = () => {
     subProducts.unsubscribe();
     subCustomers.unsubscribe();
     subSales.unsubscribe();
+    subReturns.unsubscribe();
     unsubscribe = null;
   };
   return unsubscribe;

@@ -21,12 +21,18 @@ create extension if not exists pgcrypto;
 
 create table devices (
   id            uuid primary key default gen_random_uuid(),
+  -- Stable numeric identity. Receipt numbers are allocated in blocks of
+  -- 1,000,000 from this, so two tills can never print the same receipt.
+  device_no     bigint generated always as identity unique,
   name          text not null,
   token_hash    text not null unique,
   first_seen    timestamptz not null default now(),
   last_push_at  timestamptz,
   last_pull_at  timestamptz,
   pushed_seq    bigint not null default 0 check (pushed_seq >= 0),
+  -- Highest global log seq this device has asked for (observability and any
+  -- future log retention: a device that stops pulling pins the floor).
+  last_pull_seq bigint not null default 0,
   revoked_at    timestamptz
 );
 
@@ -41,6 +47,19 @@ create table sync_log (
   logged_at  timestamptz not null default now()
 );
 create index sync_log_seq_idx on sync_log (seq);
+
+-- Dead-letter holes: a row the server permanently refused, reported by the
+-- till so the sequence can advance past it. Kept forever so a disputed sale
+-- can always be traced to the till that refused/dropped it.
+create table sync_gaps (
+  device_id  uuid not null references devices(id),
+  device_seq bigint not null,
+  table_name text,
+  record_id  text,
+  reason     text not null default '',
+  created_at timestamptz not null default now(),
+  primary key (device_id, device_seq)
+);
 
 -- ============ P/S class: profiles with tombstones ============
 
@@ -98,6 +117,9 @@ create table sales (
 );
 create index sales_customer_idx on sales (customer_id);
 create index sales_timestamp_idx on sales (timestamp);
+-- Two tills must not ring up two sales with the same M-Pesa confirmation code.
+-- Null (cash/credit) values are excluded so many non-Mpesa sales can coexist.
+create unique index sales_mpesa_reference_unique_idx on sales (mpesa_reference) where mpesa_reference is not null;
 
 create table sale_items (
   id           uuid primary key,

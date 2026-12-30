@@ -1,6 +1,7 @@
 import Dexie, { Table } from 'dexie';
-import { Product, Customer, Sale } from '@/types';
-import { db, LocalReturn, LocalAuditEntry, ensureSyncEnvelopes, DEVICE_SEQ_KEY, SYNC_PUSH_ACK_KEY, SYNC_PULL_SEQ_KEY } from './db';
+import { Product, Customer, Sale, CreditPayment, StockAdjustment } from '@/types';
+import { db, LocalReturn, LocalAuditEntry, ensureSyncEnvelopes, seedLocal, DEVICE_SEQ_KEY, SYNC_PUSH_ACK_KEY, SYNC_PULL_SEQ_KEY } from './db';
+import { requireRole, exportLocalUsersForBackup, importLocalUsersFromBackup, type StoredUser } from './auth';
 
 /**
  * Rolling local backups.
@@ -21,14 +22,20 @@ interface BackupRecord {
 }
 
 export interface BackupPayload {
-  schema_version: 1 | 2 | 3;
+  schema_version: 1 | 2 | 3 | 4;
   created_at: string;
   products: Product[];
   customers: Customer[];
   sales: Sale[];
   returns: LocalReturn[];
+  payments: CreditPayment[];
+  adjustments: StockAdjustment[];
   audit: LocalAuditEntry[];
   meta?: { key: string; value: number }[];
+  // v4: users (hashed PINs only). A replacement device can log in with the
+  // same profiles. LAN/M-Pesa tokens are deliberate secrets and are NEVER
+  // exported into a backup file — re-derive them per device on setup.
+  users?: StoredUser[];
 }
 
 class BackupDatabase extends Dexie {
@@ -45,22 +52,27 @@ class BackupDatabase extends Dexie {
 export const backupDb = new BackupDatabase();
 
 export async function createBackupPayload(): Promise<BackupPayload> {
-  const [products, customers, sales, returns, audit] = await Promise.all([
+  const [products, customers, sales, returns, payments, adjustments, audit] = await Promise.all([
     db.localProducts.toArray(),
     db.localCustomers.toArray(),
     db.localSales.toArray(),
     db.localReturns.toArray(),
+    db.localPayments.toArray(),
+    db.localAdjustments.toArray(),
     db.localAudit.toArray(),
   ]);
   return {
-    schema_version: 3,
+    schema_version: 4,
     created_at: new Date().toISOString(),
     products,
     customers,
     sales,
     returns,
+    payments,
+    adjustments,
     audit,
     meta: await db.localMeta.toArray(),
+    users: exportLocalUsersForBackup(),
   };
 }
 
@@ -100,11 +112,16 @@ export async function latestBackupMeta(): Promise<{ id: number; created_at: stri
 
 const toCents = (v: unknown): number => Math.round((typeof v === 'number' && Number.isFinite(v) ? v : 0) * 100);
 
-/** Upgrade a legacy v1 (KES floats) or v2 (no counters) payload to v3 in memory. */
-function convertLegacyToV3(payload: BackupPayload): BackupPayload {
+/** Upgrade a legacy v1 (KES floats) or v2/v3 payload to the current shape in memory. */
+function convertLegacyToCurrent(payload: BackupPayload): BackupPayload {
+  if (payload.schema_version === 3 || payload.schema_version === 4) {
+    return payload.schema_version === 4 ? payload : { ...payload, schema_version: 4 };
+  }
   return {
     ...payload,
-    schema_version: 3,
+    schema_version: 4,
+    payments: [],
+    adjustments: [],
     products: payload.products.map(p => ({
       ...p,
       selling_price: toCents(p.selling_price),
@@ -147,11 +164,22 @@ function convertLegacyToV3(payload: BackupPayload): BackupPayload {
  * the clear — restoring them from the payload could rewind the counter and
  * collide with server-side (device_id, device_seq) uniqueness.
  */
-export async function restoreFromPayload(payload: BackupPayload): Promise<void> {
-  if (payload.schema_version !== 1 && payload.schema_version !== 2 && payload.schema_version !== 3) {
+export interface RestoreOptions {
+  /** Recovery on a fresh device runs before any user can sign in. Internal use only. */
+  skipRoleCheck?: boolean;
+}
+
+export async function restoreFromPayload(payload: BackupPayload, options: RestoreOptions = {}): Promise<void> {
+  if (!options.skipRoleCheck) requireRole('admin');
+  if (payload.schema_version !== 1 && payload.schema_version !== 2 && payload.schema_version !== 3 && payload.schema_version !== 4) {
     throw new Error(`Unsupported backup schema version: ${payload.schema_version}`);
   }
-  const normalized = payload.schema_version === 3 ? payload : convertLegacyToV3(payload);
+  const normalized = convertLegacyToCurrent(payload);
+  // Validate users BEFORE wiping anything: a bad user list must fail whole.
+  const incomingUsers = Array.isArray(normalized.users) ? normalized.users : [];
+  if (incomingUsers.length > 0 && !incomingUsers.some(u => u.role === 'admin' && typeof u.pin_hash === 'string')) {
+    throw new Error('The backup users have no admin account — refusing to restore a shop without an admin');
+  }
   const liveSyncKeys = {
     device_seq: (await db.localMeta.get(DEVICE_SEQ_KEY))?.value,
     push_ack: (await db.localMeta.get(SYNC_PUSH_ACK_KEY))?.value,
@@ -170,9 +198,10 @@ export async function restoreFromPayload(payload: BackupPayload): Promise<void> 
         db.localSales.clear(),
         db.localReturns.clear(),
         db.localAudit.clear(),
-        // The event corpus restarts with the snapshot; pre-snapshot event
-        // rows (payments/adjustments) must go or derived recompute would
-        // fold them into the restored corpus.
+        // Restore is the source of truth: clear the event tables then re-hydrate
+        // from the snapshot so a repeat restore never duplicates payments or
+        // adjustments (ADR-002 §6). Counters are preserved live, not from the
+        // payload, so receipt numbering never rewinds.
         db.localPayments.clear(),
         db.localAdjustments.clear(),
         // Only a v3 payload owns the counters; legacy restores keep the
@@ -183,6 +212,8 @@ export async function restoreFromPayload(payload: BackupPayload): Promise<void> 
       await db.localCustomers.bulkAdd(normalized.customers);
       await db.localSales.bulkAdd(normalized.sales);
       await db.localReturns.bulkAdd(normalized.returns);
+      await db.localPayments.bulkAdd(normalized.payments ?? []);
+      await db.localAdjustments.bulkAdd(normalized.adjustments ?? []);
       await db.localAudit.bulkAdd(normalized.audit);
       if (normalized.meta) {
         await db.localMeta.bulkPut(
@@ -197,6 +228,12 @@ export async function restoreFromPayload(payload: BackupPayload): Promise<void> 
   // Snapshot rows carry the pre-v7 shape (no envelope / opening stock on old
   // backups): rebuild envelopes, openings, and legacy-balance events.
   await ensureSyncEnvelopes();
+  // Old snapshots may predate the local-only walk-in placeholder.
+  await seedLocal();
+  // v4 snapshots carry the shop's users (hashed PINs). LAN/M-Pesa tokens are
+  // never exported — the device re-derives them on setup.
+  // Legacy snapshots leave the device's existing users untouched.
+  if (incomingUsers.length > 0) importLocalUsersFromBackup(incomingUsers);
 }
 
 const LAST_BACKUP_RUN_KEY = 'wakulima-last-rolling-backup';

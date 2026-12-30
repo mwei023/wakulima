@@ -88,11 +88,27 @@ export const metaEntrySchema = z.object({
   value: z.number(),
 });
 
+export const backupUserSchema = z.object({
+  id: z.string().min(1),
+  email: z.string().min(1),
+  full_name: z.string().min(1),
+  role: z.enum(['admin', 'cashier']),
+  pin_hash: z.string().min(1),
+  created_at: isoDate.optional(),
+});
+
+export const backupSettingsSchema = z.object({
+  lanUrl: z.string().optional(),
+  lanToken: z.string().optional(),
+  mpesaUrl: z.string().optional(),
+  mpesaToken: z.string().optional(),
+});
+
 export const backupPayloadSchema = z.object({
-  // v1: KES floats (legacy backups). v2: integer cents (current).
-  // v3: v2 + localMeta counters (receipt sequence) so a restore never
-  // restarts receipt numbering at 1 and duplicates a printed number.
-  schema_version: z.union([z.literal(1), z.literal(2), z.literal(3)]),
+  // v1: KES floats (legacy backups). v2: integer cents. v3: v2 + localMeta
+  // counters (receipt sequence). v4: v3 + local users (hashed PINs) and
+  // shop settings, so a replacement device can log in and keep backing up.
+  schema_version: z.union([z.literal(1), z.literal(2), z.literal(3), z.literal(4)]),
   created_at: isoDate,
   products: z.array(productSchema),
   customers: z.array(customerSchema),
@@ -100,4 +116,6 @@ export const backupPayloadSchema = z.object({
   returns: z.array(returnSchema),
   audit: z.array(auditEntrySchema),
   meta: z.array(metaEntrySchema).optional(),
+  users: z.array(backupUserSchema).optional(),
+  settings: backupSettingsSchema.optional(),
 });
