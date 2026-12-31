@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import { useState, useEffect, useMemo } from 'react';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -14,6 +14,7 @@ import { formatDate, formatCurrency, activeSales } from '@/lib/utils';
 import { createAuditLog } from '@/lib/auditLog';
 import { createLocalReturn, updateLocalReturnStatus, getLocalReturns, LocalReturn } from '@/lib/db';
 import { Plus, RotateCcw, Check, X, DollarSign } from 'lucide-react';
+import type { PaymentMethodInput } from '@/types';
 
 interface SaleLine {
   product_id: string;
@@ -27,7 +28,7 @@ interface SaleSummary {
   customer_id: string;
   total_amount: number;
   timestamp: string;
-  payment_method: string;
+  payment_method: PaymentMethodInput;
   items: SaleLine[];
 }
 

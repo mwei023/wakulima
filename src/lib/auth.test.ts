@@ -19,13 +19,15 @@ import { restoreFromPayload } from './backup';
 async function clearDb() {
   await db.transaction(
     'rw',
-    [db.localProducts, db.localCustomers, db.localSales, db.localReturns, db.localAudit],
+    [db.localProducts, db.localCustomers, db.localSales, db.localReturns, db.localAudit, db.localPayments, db.localAdjustments],
     async () => {
       await db.localProducts.clear();
       await db.localCustomers.clear();
       await db.localSales.clear();
       await db.localReturns.clear();
       await db.localAudit.clear();
+      await db.localPayments.clear();
+      await db.localAdjustments.clear();
     }
   );
 }
@@ -122,6 +124,46 @@ describe('local user setup and PIN sign-in', () => {
 });
 
 describe('data-layer role enforcement', () => {
+  it('restores payments and adjustments with the rest of the ledger', async () => {
+    await seedTestFixtures();
+    const admin = listLocalUsers().find(u => u.role === 'admin')!;
+    setSession(admin);
+    const customer = (await db.localCustomers.toArray()).find(c => c.id !== 'walk-in')!;
+    const product = (await db.localProducts.toArray())[0];
+    const now = new Date().toISOString();
+    const payload = {
+      schema_version: 3 as const,
+      created_at: now,
+      products: [],
+      customers: [],
+      sales: [],
+      returns: [],
+      payments: [{
+        id: 'pay-restore',
+        customer_id: customer.id,
+        amount: 12345,
+        method: 'cash' as const,
+        note: 'restored payment',
+        created_at: now,
+        updated_at: now,
+      }],
+      adjustments: [{
+        id: 'adj-restore',
+        product_id: product.id,
+        delta: 7,
+        reason: 'stocktake' as const,
+        note: 'restored adjustment',
+        created_at: now,
+        updated_at: now,
+      }],
+      audit: [],
+    };
+    await restoreFromPayload(payload);
+    expect(await db.localPayments.count()).toBe(1);
+    expect(await db.localAdjustments.count()).toBe(1);
+    expect((await db.localPayments.get('pay-restore'))!.amount).toBe(12345);
+  });
+
   it('blocks a cashier from admin writes but allows selling', async () => {
     await seedTestFixtures(); // admin session + catalogue
     const admin = listLocalUsers().find(u => u.role === 'admin')!;
@@ -138,7 +180,7 @@ describe('data-layer role enforcement', () => {
       })
     ).rejects.toThrow(/Admin role required/i);
     await expect(createStockAdjustment({ product_id: product.id, delta: -1, reason: 'loss' })).rejects.toThrow(/Admin role required/i);
-    await expect(restoreFromPayload({ schema_version: 3, created_at: new Date().toISOString(), products: [], customers: [], sales: [], returns: [], payments: [], adjustments: [], audit: [] })).rejects.toThrow(/Admin role required/i);
+    await expect(restoreFromPayload({ schema_version: 3, created_at: new Date().toISOString(), products: [], customers: [], sales: [], returns: [], payments: [{ id: 'p1', customer_id: '00000000-0000-4000-8000-000000000201', amount: 1000, method: 'cash', created_at: new Date().toISOString(), updated_at: new Date().toISOString() }], adjustments: [{ id: 'a1', product_id: '00000000-0000-4000-8000-000000000101', delta: 1, reason: 'stocktake', created_at: new Date().toISOString(), updated_at: new Date().toISOString() }], audit: [] })).rejects.toThrow(/Admin role required/i);
     expect(() => configureSync('http://192.168.1.10:8788', 'token')).toThrow(/Admin role required/i);
 
     // A signed-in cashier can complete a sale.

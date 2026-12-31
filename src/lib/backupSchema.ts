@@ -72,6 +72,32 @@ export const returnSchema = z.object({
   completed_at: z.string().nullable().optional(),
 });
 
+export const paymentSchema = z.object({
+  id: z.string().min(1),
+  customer_id: z.string().min(1),
+  amount: z.number(),
+  method: z.enum(['cash', 'mpesa', 'opening']),
+  note: z.string().optional(),
+  created_at: isoDate,
+  updated_at: isoDate.optional(),
+  device_id: z.string().optional(),
+  device_seq: z.number().optional(),
+  deleted_at: z.string().nullable().optional(),
+});
+
+export const adjustmentSchema = z.object({
+  id: z.string().min(1),
+  product_id: z.string().min(1),
+  delta: z.number(),
+  reason: z.enum(['stocktake', 'damage', 'loss', 'found', 'receipt', 'other']),
+  note: z.string().optional(),
+  created_at: isoDate,
+  updated_at: isoDate.optional(),
+  device_id: z.string().optional(),
+  device_seq: z.number().optional(),
+  deleted_at: z.string().nullable().optional(),
+});
+
 export const auditEntrySchema = z.object({
   id: z.string().min(1),
   user_id: z.string().nullable(),
@@ -97,25 +123,18 @@ export const backupUserSchema = z.object({
   created_at: isoDate.optional(),
 });
 
-export const backupSettingsSchema = z.object({
-  lanUrl: z.string().optional(),
-  lanToken: z.string().optional(),
-  mpesaUrl: z.string().optional(),
-  mpesaToken: z.string().optional(),
-});
-
 export const backupPayloadSchema = z.object({
   // v1: KES floats (legacy backups). v2: integer cents. v3: v2 + localMeta
-  // counters (receipt sequence). v4: v3 + local users (hashed PINs) and
-  // shop settings, so a replacement device can log in and keep backing up.
+  // counters (receipt sequence). v4: v3 + local users (hashed PINs).
   schema_version: z.union([z.literal(1), z.literal(2), z.literal(3), z.literal(4)]),
   created_at: isoDate,
   products: z.array(productSchema),
   customers: z.array(customerSchema),
   sales: z.array(saleSchema),
   returns: z.array(returnSchema),
+  payments: z.array(paymentSchema).optional(),
+  adjustments: z.array(adjustmentSchema).optional(),
   audit: z.array(auditEntrySchema),
   meta: z.array(metaEntrySchema).optional(),
   users: z.array(backupUserSchema).optional(),
-  settings: backupSettingsSchema.optional(),
 });

@@ -6,8 +6,12 @@ import { BrowserRouter, Routes, Route, Navigate } from "react-router-dom";
 import { ThemeProvider } from "next-themes";
 import { AuthProvider, useAuth } from "@/hooks/useAuth";
 import { Layout } from "@/components/Layout";
-import Index from "./pages/Index";
 import Auth from "./pages/Auth";
+import Landing from "./pages/Landing";
+import Login from "./pages/Login";
+import InviteAccept from "./pages/InviteAccept";
+import Setup from "./pages/Setup";
+import Recover from "./pages/Recover";
 import NotFound from "./pages/NotFound";
 import { InstallPrompt } from "./components/InstallPrompt";
 import Install from "./pages/Install";
@@ -65,8 +69,17 @@ const App = () => (
                   <Auth />
                 </PublicRoute>
               } />
+              <Route path="/login" element={
+                <PublicRoute>
+                  <Login />
+                </PublicRoute>
+              } />
+              <Route path="/invite" element={<InviteAccept />} />
+              <Route path="/setup" element={<Setup />} />
+              <Route path="/recover" element={<Recover />} />
               <Route path="/install" element={<Install />} />
-              <Route path="/" element={
+              <Route path="/" element={<Landing />} />
+              <Route path="/app" element={
                 <ProtectedRoute>
                   <Layout />
                 </ProtectedRoute>

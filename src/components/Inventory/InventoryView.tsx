@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { AlertTriangle, Edit, Search, Plus, ChevronDown } from 'lucide-react';
+import { AlertTriangle, Edit, Search, Plus, ChevronDown, CalendarClock } from 'lucide-react';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible';
 import { Input } from '@/components/ui/input';
@@ -10,14 +10,16 @@ import { Label } from '@/components/ui/label';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { useStore } from '@/store/useStore';
 import { useRole } from '@/hooks/useRole';
-import { formatCurrency, kesToCents, centsToKes } from '@/lib/utils';
+import { formatCurrency, formatDate, kesToCents, centsToKes } from '@/lib/utils';
 import { toast } from '@/hooks/use-toast';
 import { Product } from '@/types';
+import { setProductBatch } from '@/lib/db';
+import { StocktakeDialog } from './Stocktake';
 import { CategorySelector } from './CategorySelector';
 import { newId } from '@/lib/ids';
 
 export const InventoryView = () => {
-  const { products, updateStock, addProduct, updateProduct } = useStore();
+  const { products, updateStock, addProduct, updateProduct, loadData } = useStore();
   const { isAdmin } = useRole();
   const [searchTerm, setSearchTerm] = useState('');
   const [selectedCategory, setSelectedCategory] = useState<string>('all');
@@ -25,6 +27,14 @@ export const InventoryView = () => {
   
   const [isAddDialogOpen, setIsAddDialogOpen] = useState(false);
   const [isLowStockOpen, setIsLowStockOpen] = useState(true);
+  const [isStocktakeOpen, setIsStocktakeOpen] = useState(false);
+  const [isExpiryOpen, setIsExpiryOpen] = useState(true);
+
+  const expiringSoon = products.filter(p => {
+    if (!p.expiry_date) return false;
+    const days = Math.floor((new Date(p.expiry_date).getTime() - Date.now()) / 86400000);
+    return days <= 30;
+  });
 
   const categories = [...new Set(products.map(p => p.category).filter(cat => cat && cat.trim() !== ''))];
   
@@ -47,6 +57,14 @@ export const InventoryView = () => {
         await updateStock(editingProduct.id, Number(productData.stock_quantity));
       }
       await updateProduct(productData);
+      if (productData.batch_number || productData.expiry_date) {
+        await setProductBatch(
+          editingProduct.id,
+          productData.batch_number ?? editingProduct.batch_number ?? 'BATCH-0001',
+          productData.expiry_date ?? editingProduct.expiry_date ?? new Date().toISOString().slice(0, 10),
+          Math.max(0, productData.stock_quantity),
+        );
+      }
       setEditingProduct(null);
       
       toast({
@@ -72,7 +90,9 @@ export const InventoryView = () => {
       };
 
       await addProduct(newProduct);
-
+      if (newProduct.batch_number && newProduct.expiry_date && newProduct.stock_quantity > 0) {
+        await setProductBatch(newProduct.id, newProduct.batch_number, newProduct.expiry_date, newProduct.stock_quantity);
+      }
       toast({
         title: "Product Added",
         description: `${productData.name} has been added to inventory`
@@ -125,6 +145,45 @@ export const InventoryView = () => {
         </Collapsible>
       )}
 
+      {/* Expiry alerts (Phase 6) */}
+      {expiringSoon.length > 0 && (
+        <Collapsible open={isExpiryOpen} onOpenChange={setIsExpiryOpen}>
+          <Card className="border-amber-500">
+            <CollapsibleTrigger asChild>
+              <CardHeader className="cursor-pointer hover:bg-muted/50 transition-colors">
+                <CardTitle className="flex items-center justify-between text-amber-700">
+                  <span className="flex items-center gap-2">
+                    <CalendarClock className="h-5 w-5" />
+                    Expiry Alerts ({expiringSoon.length} items)
+                  </span>
+                  <ChevronDown className={`h-5 w-5 transition-transform ${isExpiryOpen ? '' : '-rotate-90'}`} />
+                </CardTitle>
+              </CardHeader>
+            </CollapsibleTrigger>
+            <CollapsibleContent>
+              <CardContent>
+                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+                  {expiringSoon.map(product => {
+                    const days = Math.floor((new Date(product.expiry_date!).getTime() - Date.now()) / 86400000);
+                    return (
+                      <div key={product.id} className="p-3 border rounded-lg">
+                        <h4 className="font-medium">{product.name}</h4>
+                        <p className="text-sm text-muted-foreground">
+                          Batch: {product.batch_number ?? '—'} · Expires: {formatDate(product.expiry_date!)}
+                        </p>
+                        <p className={`text-sm font-medium ${days < 0 ? 'text-destructive' : 'text-amber-700'}`}>
+                          {days < 0 ? `Expired ${-days} days ago` : `Expires in ${days} day${days === 1 ? '' : 's'}`}
+                        </p>
+                      </div>
+                    );
+                  })}
+                </div>
+              </CardContent>
+            </CollapsibleContent>
+          </Card>
+        </Collapsible>
+      )}
+
       {/* Controls */}
       <div className="flex flex-col sm:flex-row gap-4 items-start sm:items-center">
         <div className="flex-1 flex gap-2">
@@ -152,7 +211,20 @@ export const InventoryView = () => {
         
         {isAdmin && (
           <>
-            
+            <Dialog open={isStocktakeOpen} onOpenChange={setIsStocktakeOpen}>
+              <DialogTrigger asChild>
+                <Button variant="outline">
+                  <CalendarClock className="h-4 w-4 mr-2" />
+                  Stocktake
+                </Button>
+              </DialogTrigger>
+              <StocktakeDialog
+                open={isStocktakeOpen}
+                onOpenChange={setIsStocktakeOpen}
+                onDone={() => void loadData()}
+              />
+            </Dialog>
+
             <Dialog open={isAddDialogOpen} onOpenChange={setIsAddDialogOpen}>
               <DialogTrigger asChild>
                 <Button>
@@ -208,6 +280,12 @@ export const InventoryView = () => {
                       {product.stock_quantity} {product.unit}s
                     </Badge>
                   </div>
+                  {product.expiry_date && (
+                    <div>
+                      <p className="text-muted-foreground">Expires</p>
+                      <Badge variant="outline">{formatDate(product.expiry_date)}</Badge>
+                    </div>
+                  )}
                   {isAdmin && (
                     <div>
                       <p className="text-muted-foreground">Profit/Unit</p>
@@ -259,6 +337,8 @@ const ProductForm = ({
     stock_quantity: product?.stock_quantity || 0,
     reorder_level: product?.reorder_level || 0,
     barcode: product?.barcode || '',
+    batch_number: product?.batch_number || '',
+    expiry_date: product?.expiry_date || '',
     store_id: product?.store_id || '9ddf957b-327f-4b93-9374-7455d2a7480b' // Default store or from product
   });
 
@@ -304,6 +384,26 @@ const ProductForm = ({
             id="barcode"
             value={formData.barcode}
             onChange={(e) => setFormData({...formData, barcode: e.target.value})}
+          />
+        </div>
+
+        <div>
+          <Label htmlFor="batch_number">Batch Number</Label>
+          <Input
+            id="batch_number"
+            value={formData.batch_number}
+            onChange={(e) => setFormData({...formData, batch_number: e.target.value})}
+            placeholder="e.g. LOT-2026-01"
+          />
+        </div>
+
+        <div>
+          <Label htmlFor="expiry_date">Expiry Date</Label>
+          <Input
+            id="expiry_date"
+            type="date"
+            value={formData.expiry_date}
+            onChange={(e) => setFormData({...formData, expiry_date: e.target.value})}
           />
         </div>
         
@@ -380,7 +480,9 @@ const ProductEditForm = ({
     cost_price: centsToKes(product?.cost_price ?? 0),
     stock_quantity: product?.stock_quantity || 0,
     reorder_level: product?.reorder_level || 0,
-    barcode: product?.barcode || ''
+    barcode: product?.barcode || '',
+    batch_number: product?.batch_number || '',
+    expiry_date: product?.expiry_date || ''
   });
 
   const handleSubmit = (e: React.FormEvent) => {
@@ -481,12 +583,34 @@ const ProductEditForm = ({
             />
           </div>
 
-          <div>
-            <Label htmlFor="edit-barcode" className="text-base font-medium">Barcode</Label>
+<div>
+            <Label htmlFor="edit-barcode">Barcode</Label>
             <Input
               id="edit-barcode"
               value={formData.barcode}
               onChange={(e) => setFormData({...formData, barcode: e.target.value})}
+              className="mt-2 p-3"
+            />
+          </div>
+
+          <div>
+            <Label htmlFor="edit-batch-number">Batch Number</Label>
+            <Input
+              id="edit-batch-number"
+              value={formData.batch_number}
+              onChange={(e) => setFormData({...formData, batch_number: e.target.value})}
+              className="mt-2 p-3"
+              placeholder="e.g. LOT-2026-01"
+            />
+          </div>
+
+          <div>
+            <Label htmlFor="edit-expiry-date">Expiry Date</Label>
+            <Input
+              id="edit-expiry-date"
+              type="date"
+              value={formData.expiry_date}
+              onChange={(e) => setFormData({...formData, expiry_date: e.target.value})}
               className="mt-2 p-3"
             />
           </div>

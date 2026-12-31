@@ -1,10 +1,11 @@
 import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
-import { Product, Customer, Sale, CartItem, PendingOrder, PurchaseOrder, Shift } from '@/types';
+import { Product, Customer, Sale, CartItem, PendingOrder, PurchaseOrder, Shift, DiscountType, PaymentMethodInput, ProcessSaleOptions } from '@/types';
 import { offlineManager, db, seedLocal, processLocalSale, voidLocalSale, createSyncedRecord, updateSyncedRecord, createStockAdjustment, createCreditPayment, type LocalReturn, createPurchaseOrder, receivePurchaseOrder, cancelPurchaseOrder, openShift, closeShift, getActiveShift } from '@/lib/db';
 import { logSaleTransaction, createAuditLog } from '@/lib/auditLog';
 import { STORE_ID } from '@/lib/backend';
 import { newId } from '@/lib/ids';
+import { ensureSettings } from '@/lib/settings';
 
 interface StoreState {
   // Data
@@ -35,7 +36,7 @@ interface StoreState {
   setSelectedCustomer: (customer: Customer | null) => void;
 
   // Sales actions
-  completeSale: (paymentMethod: 'cash' | 'mpesa' | 'credit', mpesaReference?: string) => Promise<string | null>;
+  completeSale: (paymentMethod: PaymentMethodInput, mpesaReference?: string, options?: ProcessSaleOptions) => Promise<string | null>;
   voidSale: (saleId: string, reason: string) => Promise<string | null>;
 
   // Inventory actions
@@ -122,6 +123,7 @@ export const useStore = create<StoreState>()(
       loadData: async () => {
         try {
           await seedLocal();
+          await ensureSettings();
           const [products, customers, sales, returns, purchaseOrders, shifts] = await Promise.all([
             db.localProducts.toArray(),
             db.localCustomers.toArray(),
@@ -210,57 +212,75 @@ export const useStore = create<StoreState>()(
       },
 
       // Sales actions (atomic local transaction: stock + credit checked together)
-      completeSale: async (paymentMethod: 'cash' | 'mpesa' | 'credit', mpesaReference?: string): Promise<string | null> => {
-        const { cart, selectedCustomer, products } = get();
+  completeSale: async (
+    paymentMethod: PaymentMethodInput,
+    mpesaReference?: string,
+    options?: ProcessSaleOptions
+  ): Promise<string | null> => {
+    const { cart, selectedCustomer, products } = get();
 
-        const validCart = cart.filter(item => item.product?.id && typeof item.product.id === 'string' && item.product.id !== '');
-        if (validCart.length !== cart.length) {
-          console.warn('Removed invalid cart items');
-          set({ cart: validCart });
-        }
+    const validCart = cart.filter(item => item.product?.id && typeof item.product.id === 'string' && item.product.id !== '');
+    if (validCart.length !== cart.length) {
+      console.warn('Removed invalid cart items');
+      set({ cart: validCart });
+    }
 
-        if (validCart.length === 0) return null;
+    if (validCart.length === 0) return null;
 
-        const totalAmount = validCart.reduce((sum, item) => sum + item.total, 0);
+    const subtotal = validCart.reduce((sum, item) => sum + item.total, 0);
+    const discountType: DiscountType = options?.discount_type ?? 'none';
+    const discountValue = options?.discount_value ?? 0;
+    let discount = 0;
+    if (discountType === 'percentage') {
+      discount = Math.round((subtotal * Math.max(0, Math.min(100, discountValue))) / 100);
+    } else if (discountType === 'fixed') {
+      discount = Math.min(subtotal, Math.max(0, Math.round(discountValue)));
+    }
+    const taxable = Math.max(0, subtotal - discount);
+    const taxRate = options?.tax_rate ?? 0;
+    const tax = Math.round((taxable * Math.max(0, Math.min(100, taxRate))) / 100);
+    const totalAmount = taxable + tax;
 
-        if (paymentMethod === 'credit') {
-          if (!selectedCustomer || selectedCustomer.id === 'walk-in') {
-            return null;
-          }
-          if (selectedCustomer.outstanding_balance + totalAmount > selectedCustomer.credit_limit) {
-            return null;
-          }
-        }
+    if (paymentMethod === 'credit') {
+      if (!selectedCustomer || selectedCustomer.id === 'walk-in') {
+        return null;
+      }
+      if (selectedCustomer.outstanding_balance + totalAmount > selectedCustomer.credit_limit) {
+        return null;
+      }
+    }
 
-        for (const item of validCart) {
-          const product = products.find(p => p.id === item.product.id);
-          if (!product) {
-            return null;
-          }
-          if (item.quantity > product.stock_quantity) {
-            return null;
-          }
-        }
+    for (const item of validCart) {
+      const product = products.find(p => p.id === item.product.id);
+      if (!product) {
+        return null;
+      }
+      if (item.quantity > product.stock_quantity) {
+        return null;
+      }
+    }
 
-        if (!validCart.every(item => isValidProduct(item.product))) {
-          return null;
-        }
+    if (!validCart.every(item => isValidProduct(item.product))) {
+      return null;
+    }
 
-        try {
-          const saleId = await processLocalSale(
-            STORE_ID,
-            selectedCustomer?.id || null,
-            paymentMethod,
-            validCart.map(item => ({
-              product_id: item.product.id,
-              product_name: item.product.name,
-              quantity: item.quantity,
-              unit_price: item.product.selling_price,
-              total_line: item.total
-            })),
-            totalAmount,
-            mpesaReference
-          );
+    try {
+      const saleId = await processLocalSale(
+        STORE_ID,
+        selectedCustomer?.id || null,
+        paymentMethod,
+        validCart.map(item => ({
+          product_id: item.product.id,
+          product_name: item.product.name,
+          quantity: item.quantity,
+          unit_price: item.product.selling_price,
+          total_line: item.total
+        })),
+        subtotal,
+        mpesaReference,
+        null,
+        { ...options, subtotal, discount_type: discountType, discount_value: discountValue, tax_rate: taxRate, payments: options?.payments }
+      );
 
           await refreshFromDb(set as (partial: Partial<StoreState>) => void);
 

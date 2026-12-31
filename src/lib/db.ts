@@ -1,9 +1,10 @@
 import Dexie, { Table } from 'dexie';
-import { Product, Customer, Sale, CreditPayment, StockAdjustment, PurchaseOrder, Shift } from '@/types';
+import { Product, Customer, Sale, CreditPayment, StockAdjustment, PurchaseOrder, Shift, PaymentMethodInput, ProcessSaleOptions, Stocktake, StocktakeItem, StockBatch } from '@/types';
 import { STORE_ID } from '@/lib/backend';
 import { newId } from '@/lib/ids';
 import { getSession, requireRole, requireSignedIn } from '@/lib/auth';
 import { validateMpesaReference } from '@/lib/mpesa';
+import { DEFAULT_BUSINESS_INFO, DEFAULT_TAX_RATE } from './settingsDefaults';
 
 /** Rows in transit between IndexedDB and the sync wire; the server validates the column set. */
 type SyncRow = Record<string, unknown>;
@@ -45,6 +46,13 @@ export interface LocalAuditEntry {
 export interface LocalMetaEntry {
   key: string;
   value: number;
+}
+
+/** Shop settings rows (key → JSON-encoded string). Mirrors settings.ts. */
+export interface LocalSettingEntry {
+  key: string;
+  value: string;
+  updated_at: string;
 }
 
 /**
@@ -90,6 +98,9 @@ class OfflineDatabase extends Dexie {
   localShifts!: Table<Shift, string>;
   localOutbox!: Table<LocalOutboxEntry, number>;
   localMeta!: Table<LocalMetaEntry, string>;
+  localSettings!: Table<LocalSettingEntry, string>;
+  localStocktakes!: Table<Stocktake, string>;
+  localBatches!: Table<StockBatch, number>;
 
   constructor() {
     super('WakulimaAgrovetDB');
@@ -274,6 +285,37 @@ class OfflineDatabase extends Dexie {
     this.version(10).stores({
       localShifts: 'id, user_id, status, opened_at'
     });
+    // v11: shop settings key/value table (tax rate + business profile) plus
+    // the FIFO batch ledger and stocktake records added by Phases 6 and 9.
+    this.version(11).stores({
+      localProducts: 'id, store_id, category',
+      localCustomers: 'id',
+      localSales: 'id, store_id, timestamp, mpesa_reference',
+      localReturns: 'id, sale_id, status, created_at',
+      localAudit: 'id, created_at, table_name, action',
+      localPayments: 'id, customer_id, created_at',
+      localAdjustments: 'id, product_id, created_at',
+      localPurchaseOrders: 'id, supplier_name, status, created_at',
+      localShifts: 'id, user_id, status, opened_at',
+      localOutbox: 'seq',
+      localMeta: 'key',
+      localSettings: 'key',
+      localStocktakes: 'id, created_at, status',
+      localBatches: '++id, product_id, expiry_date, batch_number'
+    }).upgrade(async tx => {
+      const t = tx.table('localSettings');
+      const existing = await t.toArray();
+      const have = new Set(existing.map(r => r.key));
+      const now = new Date().toISOString();
+      const defaults = [
+        { key: 'tax_rate', value: JSON.stringify(DEFAULT_TAX_RATE), updated_at: now },
+        { key: 'business_name', value: JSON.stringify(DEFAULT_BUSINESS_INFO.name), updated_at: now },
+        { key: 'business_address', value: JSON.stringify(DEFAULT_BUSINESS_INFO.address), updated_at: now },
+        { key: 'business_phone', value: JSON.stringify(DEFAULT_BUSINESS_INFO.phone), updated_at: now },
+        { key: 'business_email', value: JSON.stringify(DEFAULT_BUSINESS_INFO.email), updated_at: now },
+      ].filter(r => !have.has(r.key));
+      if (defaults.length > 0) await t.bulkPut(defaults);
+    });
   }
 }
 
@@ -395,7 +437,8 @@ export function toWireRecord(table: string, input: object | null): Record<string
         // walk-in (server schema). A legacy stored 'walk-in' sentinel is
         // normalised here so it can never be emitted as a non-uuid FK.
         customer_id: row.customer_id === 'walk-in' ? null : (row.customer_id ?? null), total_amount: row.total_amount,
-        payment_method: row.payment_method, mpesa_reference: row.mpesa_reference ?? null,
+        payment_method: Array.isArray(row.payment_method) ? row.payment_method[0]?.method ?? 'cash' : row.payment_method,
+        mpesa_reference: row.mpesa_reference ?? null,
         receipt_number: row.receipt_number ?? 0, status: row.status,
         timestamp: row.timestamp, store_id: row.store_id ?? STORE_ID,
       };
@@ -853,6 +896,104 @@ export async function createStockAdjustment(input: {
 }
 
 // ======================================================================
+// Phase 6: FIFO batch ledger
+// ======================================================================
+export async function addStockBatch(
+  productId: string,
+  batchNumber: string,
+  expiryDate: string,
+  quantity: number,
+): Promise<number> {
+  requireSignedIn();
+  if (!Number.isFinite(quantity) || quantity < 0) throw new Error('Batch quantity must be zero or greater');
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(expiryDate)) throw new Error('Expiry date must be YYYY-MM-DD');
+  const now = new Date().toISOString();
+  const batch: StockBatch = {
+    product_id: productId,
+    batch_number: batchNumber,
+    expiry_date: expiryDate,
+    quantity,
+    created_at: now,
+    updated_at: now,
+  };
+  return db.localBatches.add(batch);
+}
+
+/** Point a product's single default batch at the given label/expiry/qty. */
+export async function setProductBatch(
+  productId: string,
+  batchNumber: string,
+  expiryDate: string,
+  quantity: number,
+): Promise<void> {
+  requireSignedIn();
+  const existing = (await db.localBatches.where('product_id').equals(productId).toArray())
+    .sort((a, b) => a.expiry_date.localeCompare(b.expiry_date))[0];
+  if (existing) {
+    await db.localBatches.update(existing.id!, { batch_number: batchNumber, expiry_date: expiryDate, quantity, updated_at: new Date().toISOString() });
+  } else if (quantity > 0) {
+    await addStockBatch(productId, batchNumber, expiryDate, quantity);
+  }
+}
+
+// ======================================================================
+// Phase 9: stocktake — count, compare, adjust
+// ======================================================================
+export async function submitStocktake(
+  items: { product_id: string; counted_quantity: number }[],
+  note: string,
+  userId?: string | null,
+): Promise<string> {
+  requireSignedIn();
+  const now = new Date().toISOString();
+  return db.transaction('rw', [db.localStocktakes, db.localAdjustments, db.localProducts, db.localMeta, db.localAudit, db.localOutbox], async () => {
+    const stocktakeId = newId();
+    const rows: StocktakeItem[] = [];
+    for (const item of items) {
+      const product = await db.localProducts.get(item.product_id);
+      if (!product) throw new Error(`Product ${item.product_id} not found`);
+      if (!Number.isFinite(item.counted_quantity) || !Number.isInteger(item.counted_quantity)) {
+        throw new Error('Counted quantity must be a whole number');
+      }
+      const delta = item.counted_quantity - product.stock_quantity;
+      rows.push({
+        product_id: product.id,
+        product_name: product.name,
+        system_quantity: product.stock_quantity,
+        counted_quantity: item.counted_quantity,
+        delta,
+      });
+      if (delta === 0) continue;
+      const adjustment: StockAdjustment = {
+        id: newId(),
+        product_id: product.id,
+        delta,
+        reason: 'stocktake',
+        note: note ? `stocktake ${stocktakeId}: ${note}` : `stocktake ${stocktakeId}`,
+        created_at: now,
+        updated_at: now,
+      };
+      const stamped = await stampEnvelope(adjustment);
+      await db.localAdjustments.put(stamped);
+      await enqueueOutbox(stamped, 'adjustments');
+      await db.localProducts.put({ ...product, stock_quantity: product.stock_quantity + delta });
+      await addAudit('stocktake_adjust', 'adjustments', stamped.id, { delta, stocktake_id: stocktakeId }, userId ?? getSessionUserId());
+    }
+    const take: Stocktake = {
+      id: stocktakeId,
+      user_id: userId ?? getSessionUserId() ?? '',
+      created_at: now,
+      status: 'submitted',
+      note,
+      items: rows,
+    };
+    await db.localStocktakes.add(await stampEnvelope(take));
+    notifyMutation();
+    return stocktakeId;
+  });
+}
+
+// ======================================================================
 // Purchase orders / goods-in (stock receiving)
 // ======================================================================
 
@@ -1184,47 +1325,106 @@ export async function nextReceiptNumber(): Promise<number> {
 export async function processLocalSale(
   storeId: string,
   customerId: string | null,
-  paymentMethod: 'cash' | 'mpesa' | 'credit',
+  paymentMethod: PaymentMethodInput,
   items: { product_id: string; product_name: string; quantity: number; unit_price: number; total_line: number }[],
   totalAmount: number,
   mpesaReference?: string,
-  userId?: string | null
+  userId?: string | null,
+  options?: ProcessSaleOptions
 ): Promise<string> {
   requireSignedIn();
-  return db.transaction('rw', [db.localProducts, db.localCustomers, db.localSales, db.localMeta, db.localAudit, db.localOutbox], async () => {
-    if (paymentMethod === 'credit') {
+  return db.transaction('rw', [db.localProducts, db.localCustomers, db.localSales, db.localMeta, db.localAudit, db.localOutbox, db.localBatches], async () => {
+    const effectiveMethod: PaymentMethodInput = options?.payments?.length ? options.payments : paymentMethod;
+    const isCredit = effectiveMethod === 'credit' ||
+      (Array.isArray(effectiveMethod) && effectiveMethod.some(p => p.method === 'credit' && p.amount > 0));
+    const subtotal = options
+      ? (options.subtotal ?? items.reduce((sum, i) => sum + i.total_line, 0))
+      : totalAmount;
+    const discountType = options?.discount_type ?? 'none';
+    const discountValue = options?.discount_value ?? 0;
+    const taxRate = options?.tax_rate ?? 0;
+    let discountAmount = 0;
+    if (discountType === 'percentage') {
+      discountAmount = Math.round((subtotal * Math.max(0, Math.min(100, discountValue))) / 100);
+    } else if (discountType === 'fixed') {
+      discountAmount = Math.min(subtotal, Math.max(0, Math.round(discountValue)));
+    }
+    const taxable = Math.max(0, subtotal - discountAmount);
+    const taxAmount = Math.round((taxable * Math.max(0, Math.min(100, taxRate))) / 100);
+    const total = taxable + taxAmount;
+
+    if (options?.payments) {
+      const paid = options.payments.reduce((sum, p) => sum + p.amount, 0);
+      if (paid !== total) throw new Error('Payment total does not match the sale total');
+    }
+
+    if (isCredit) {
       if (!customerId || customerId === 'walk-in') throw new Error('Credit sales require a registered customer');
       const customer = await db.localCustomers.get(customerId);
       if (!customer) throw new Error('Customer not found');
-      if (customer.outstanding_balance + totalAmount > customer.credit_limit) {
+      const creditDue = Array.isArray(effectiveMethod)
+        ? effectiveMethod.filter(p => p.method === 'credit').reduce((sum, p) => sum + p.amount, 0)
+        : total;
+      if (customer.outstanding_balance + creditDue > customer.credit_limit) {
         throw new Error('Sale exceeds customer credit limit');
       }
     }
     let mpesaRef: string | undefined;
-    if (paymentMethod === 'mpesa') {
-      mpesaRef = validateMpesaReference(mpesaReference);
-      // Uniqueness is checked inside the sale transaction against ALL local
-      // sales (including voided ones: the Safaricom payment still existed).
-      const duplicate = await db.localSales.where('mpesa_reference').equals(mpesaRef).first();
-      if (duplicate) {
-        const label = duplicate.receipt_number ? `receipt #${duplicate.receipt_number}` : `sale ${duplicate.id}`;
-        throw new Error(`M-Pesa code ${mpesaRef} has already been used on ${label}`);
+    const mpesaSplits = Array.isArray(effectiveMethod)
+      ? effectiveMethod.filter(p => p.method === 'mpesa')
+      : effectiveMethod === 'mpesa'
+        ? [{ method: 'mpesa' as const, amount: total, reference: mpesaReference }]
+        : [];
+    if (mpesaSplits.length > 0) {
+      if (!Array.isArray(effectiveMethod) && !mpesaReference) {
+        throw new Error('M-Pesa reference is required');
       }
+      const validatedRefs: string[] = [];
+      for (const p of mpesaSplits) {
+        const raw = p.reference ?? mpesaReference;
+        if (!raw) throw new Error('M-Pesa reference is required');
+        const validated = validateMpesaReference(raw);
+        validatedRefs.push(validated);
+        const duplicate = await db.localSales.where('mpesa_reference').equals(validated).first();
+        if (duplicate) {
+          const label = duplicate.receipt_number ? `receipt #${duplicate.receipt_number}` : `sale ${duplicate.id}`;
+          throw new Error(`M-Pesa code ${validated} has already been used on ${label}`);
+        }
+      }
+      mpesaRef = validatedRefs[0];
     }
+    // FIFO: consume the earliest-expiring batch first when batches exist.
     for (const item of items) {
       const product = await db.localProducts.get(item.product_id);
       if (!product) throw new Error(`Product ${item.product_name} not found`);
       if (product.stock_quantity < item.quantity) {
         throw new Error(`Insufficient stock for ${item.product_name}. Available: ${product.stock_quantity}, Requested: ${item.quantity}`);
       }
-    }
-    for (const item of items) {
-      const product = (await db.localProducts.get(item.product_id))!;
+      const batches = (await db.localBatches.where('product_id').equals(item.product_id).toArray())
+        .filter(b => b.quantity > 0)
+        .sort((a, b) => a.expiry_date.localeCompare(b.expiry_date) || a.batch_number.localeCompare(b.batch_number));
+      if (batches.length === 0) {
+        await db.localProducts.update(item.product_id, { stock_quantity: product.stock_quantity - item.quantity });
+        continue;
+      }
+      let remaining = item.quantity;
+      for (const batch of batches) {
+        if (remaining <= 0) break;
+        const take = Math.min(remaining, batch.quantity);
+        await db.localBatches.update(batch.id!, { quantity: batch.quantity - take, updated_at: new Date().toISOString() });
+        remaining -= take;
+      }
+      if (remaining > 0) {
+        throw new Error(`Insufficient stock for ${item.product_name}`);
+      }
       await db.localProducts.update(item.product_id, { stock_quantity: product.stock_quantity - item.quantity });
     }
-    if (paymentMethod === 'credit' && customerId) {
+    if (isCredit && customerId) {
       const customer = (await db.localCustomers.get(customerId))!;
-      await db.localCustomers.update(customerId, { outstanding_balance: customer.outstanding_balance + totalAmount });
+      const creditDue = Array.isArray(effectiveMethod)
+        ? effectiveMethod.filter(p => p.method === 'credit').reduce((sum, p) => sum + p.amount, 0)
+        : total;
+      await db.localCustomers.update(customerId, { outstanding_balance: customer.outstanding_balance + creditDue });
     }
     const saleId = newId();
     const base: Sale = {
@@ -1233,9 +1433,16 @@ export async function processLocalSale(
       // wire (and the server) model walk-in as customer_id null. Store it
       // canonically so local, wire, and server shapes always agree.
       customer_id: customerId === 'walk-in' ? null : customerId,
-      total_amount: totalAmount,
-      payment_method: paymentMethod,
-      ...(paymentMethod === 'mpesa' ? { mpesa_reference: mpesaRef } : {}),
+      total_amount: total,
+      subtotal_amount: subtotal,
+      discount_type: discountType,
+      discount_value: discountValue,
+      discount_amount: discountAmount,
+      tax_rate: taxRate,
+      tax_amount: taxAmount,
+      payment_method: effectiveMethod,
+      ...(effectiveMethod === 'mpesa' ? { mpesa_reference: mpesaRef } : {}),
+      ...(Array.isArray(effectiveMethod) ? { payments: effectiveMethod } : {}),
       receipt_number: await nextReceiptNumber(),
       status: 'completed',
       timestamp: new Date().toISOString(),
@@ -1245,7 +1452,7 @@ export async function processLocalSale(
     const sale = await stampEnvelope(base);
     await db.localSales.add(sale);
     await enqueueOutbox(sale, 'sales');
-    await addAudit('create_sale', 'sales', saleId, { total: totalAmount, method: paymentMethod, items: items.length }, userId);
+    await addAudit('create_sale', 'sales', saleId, { total, subtotal, discount: discountAmount, tax: taxAmount, method: effectiveMethod, items: items.length }, userId);
     notifyMutation();
     return saleId;
   });

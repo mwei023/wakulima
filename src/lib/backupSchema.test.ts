@@ -20,8 +20,14 @@ const validPayload: BackupPayload = {
     items: [{ id: 'i1', sale_id: 's1', product_id: 'p1', product_name: 'Fertilizer', quantity: 1, unit_price: 500, total_line: 500 }],
   }],
   returns: [],
-  payments: [],
-  adjustments: [],
+  payments: [{
+    id: 'pay1', customer_id: 'c1', amount: 25000, method: 'cash',
+    note: 'partial payment', created_at: '2026-09-29T10:00:00.000Z',
+  }],
+  adjustments: [{
+    id: 'adj1', product_id: 'p1', delta: -2, reason: 'damage',
+    note: 'spoiled stock', created_at: '2026-09-29T10:00:00.000Z',
+  }],
   audit: [],
 };
 
@@ -37,7 +43,7 @@ describe('backup payload schema', () => {
     expect(backupPayloadSchema.safeParse({ ...validPayload, schema_version: 3, meta: [{ key: 'receipt_seq', value: 4 }] }).success).toBe(true);
   });
 
-  it('accepts v4 payloads with users (hashed PINs) and shop settings', () => {
+  it('accepts v4 payloads with users (hashed PINs)', () => {
     const v4 = {
       ...validPayload,
       schema_version: 4,
@@ -45,11 +51,16 @@ describe('backup payload schema', () => {
         id: 'u1', email: 'owner@shop.local', full_name: 'Owner', role: 'admin',
         pin_hash: 'sha256-iter$10$aa$bb', created_at: '2026-01-01T00:00:00.000Z',
       }],
-      settings: { lanUrl: 'https://shop.example.com', lanToken: 'tok', mpesaUrl: 'https://shop.example.com', mpesaToken: 'tok' },
     };
     expect(backupPayloadSchema.safeParse(v4).success).toBe(true);
     expect(backupPayloadSchema.safeParse({ ...v4, users: [{ ...v4.users[0], role: 'root' }] }).success).toBe(false);
-    expect(backupPayloadSchema.safeParse({ ...v4, settings: { lanUrl: 5 } }).success).toBe(false);
+  });
+
+  it('validates payments and adjustments in the payload', () => {
+    const badPayment = { ...validPayload, payments: [{ ...validPayload.payments[0], amount: 'free' }] };
+    expect(backupPayloadSchema.safeParse(badPayment).success).toBe(false);
+    const badAdjustment = { ...validPayload, adjustments: [{ ...validPayload.adjustments[0], reason: 'teleport' }] };
+    expect(backupPayloadSchema.safeParse(badAdjustment).success).toBe(false);
   });
 
   it('rejects unknown schema versions', () => {

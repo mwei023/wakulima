@@ -32,6 +32,10 @@ import {
   getSyncStatus,
   subscribeSyncStatus,
   runSyncNow,
+  getDeadLettered,
+  retryDeadLetter,
+  retryAllDeadLetters,
+  clearDeadLettered,
 } from '@/lib/sync-client';
 import {
   getMpesaConfig,
@@ -42,6 +46,7 @@ import {
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import type { BadgeProps } from '@/components/ui/badge';
+import { getTaxRate, setTaxRate, getBusinessInfo, setBusinessInfo, type BusinessInfo } from '@/lib/settings';
 
 export const Settings = () => {
   const { isOnline, sales } = useStore();
@@ -59,6 +64,66 @@ export const Settings = () => {
   const [mpesaToken, setMpesaToken] = useState('');
   const [mpesaConfigured, setMpesaConfigured] = useState(false);
   const [mpesaMsg, setMpesaMsg] = useState<string | null>(null);
+  const [taxRate, setTaxRateInput] = useState('0');
+  const [businessInfo, setBusinessInfoState] = useState<BusinessInfo>({ name: '', address: '', phone: '', email: '' });
+  const [settingsMsg, setSettingsMsg] = useState<string | null>(null);
+  const [deadLetters, setDeadLetters] = useState<ReturnType<typeof getDeadLettered>>([]);
+  const [deadMsg, setDeadMsg] = useState<string | null>(null);
+
+  const reloadDeadLetters = () => setDeadLetters(getDeadLettered());
+
+  useEffect(() => {
+    void getTaxRate().then(rate => setTaxRateInput(String(rate)));
+    void getBusinessInfo().then(info => setBusinessInfoState(info));
+    reloadDeadLetters();
+  }, []);
+
+  const retryOne = async (seq: number) => {
+    setDeadMsg(null);
+    const ok = await retryDeadLetter(seq);
+    if (ok) {
+      setDeadMsg('Requeued — sync will retry it on the next cycle');
+      await runSyncNow().catch(() => undefined);
+    } else {
+      setDeadMsg('That entry has no stored payload to retry');
+    }
+    reloadDeadLetters();
+  };
+
+  const retryAll = async () => {
+    setDeadMsg(null);
+    const n = await retryAllDeadLetters();
+    setDeadMsg(`Requeued ${n} entr${n === 1 ? 'y' : 'ies'} — sync will retry them`);
+    await runSyncNow().catch(() => undefined);
+    reloadDeadLetters();
+  };
+
+  const clearAllDead = () => {
+    clearDeadLettered();
+    setDeadMsg('Dead-letter queue cleared');
+    reloadDeadLetters();
+  };
+
+  const saveTaxRate = () => {
+    const rate = Number(taxRate);
+    if (!Number.isFinite(rate) || rate < 0 || rate > 100) {
+      setSettingsMsg('Tax rate must be between 0 and 100');
+      return;
+    }
+    void setTaxRate(rate)
+      .then(() => { setSettingsMsg('Tax rate saved'); toast({ title: 'Tax rate saved', description: `${rate}% applies to new sales` }); })
+      .catch(err => setSettingsMsg(err instanceof Error ? err.message : 'Could not save tax rate'));
+  };
+
+  const saveBusinessInfo = () => {
+    if (!businessInfo.name.trim()) {
+      setSettingsMsg('Business name is required');
+      return;
+    }
+    void setBusinessInfo({ ...businessInfo, name: businessInfo.name.trim() })
+      .then(() => { setSettingsMsg('Business info saved'); toast({ title: 'Business info saved', description: 'Receipts and reports will use this profile' }); })
+      .catch(err => setSettingsMsg(err instanceof Error ? err.message : 'Could not save business info'));
+  };
 
   useEffect(() => {
     const cfg = getSyncConfig();
@@ -123,6 +188,114 @@ export const Settings = () => {
 
   return (
     <div className="space-y-6">
+      {/* Shop profile + tax */}
+      <Card>
+        <CardHeader>
+          <CardTitle className="flex items-center gap-2">
+            <SettingsIcon className="h-5 w-5" />
+            Shop Settings
+          </CardTitle>
+        </CardHeader>
+        <CardContent className="space-y-4">
+          <div className="grid gap-2 sm:grid-cols-2">
+            <div>
+              <Label htmlFor="tax-rate" className="text-xs text-muted-foreground">Tax rate (%)</Label>
+              <Input
+                id="tax-rate"
+                type="number"
+                min={0}
+                max={100}
+                step="0.01"
+                value={taxRate}
+                onChange={e => setTaxRateInput(e.target.value)}
+              />
+              <p className="text-xs text-muted-foreground mt-1">Added to the discounted subtotal on every sale.</p>
+            </div>
+            <div className="flex items-end">
+              <Button size="sm" onClick={saveTaxRate}>Save tax rate</Button>
+            </div>
+          </div>
+          <Separator />
+          <div className="grid gap-3 sm:grid-cols-2">
+            <div>
+              <Label htmlFor="biz-name" className="text-xs text-muted-foreground">Business name</Label>
+              <Input id="biz-name" value={businessInfo.name} onChange={e => setBusinessInfoState({ ...businessInfo, name: e.target.value })} />
+            </div>
+            <div>
+              <Label htmlFor="biz-phone" className="text-xs text-muted-foreground">Phone</Label>
+              <Input id="biz-phone" value={businessInfo.phone} onChange={e => setBusinessInfoState({ ...businessInfo, phone: e.target.value })} />
+            </div>
+            <div>
+              <Label htmlFor="biz-email" className="text-xs text-muted-foreground">Email</Label>
+              <Input id="biz-email" value={businessInfo.email} onChange={e => setBusinessInfoState({ ...businessInfo, email: e.target.value })} />
+            </div>
+            <div>
+              <Label htmlFor="biz-address" className="text-xs text-muted-foreground">Address</Label>
+              <Input id="biz-address" value={businessInfo.address} onChange={e => setBusinessInfoState({ ...businessInfo, address: e.target.value })} />
+            </div>
+          </div>
+          <div className="flex items-center gap-2">
+            <Button size="sm" onClick={saveBusinessInfo}>Save business info</Button>
+            {settingsMsg && <span className="text-xs text-muted-foreground">{settingsMsg}</span>}
+          </div>
+        </CardContent>
+      </Card>
+
+      {/* Failed sync queue (dead letter) */}
+      <Card>
+        <CardHeader>
+          <CardTitle className="flex items-center justify-between">
+            <span className="flex items-center gap-2">
+              <ShieldAlert className="h-5 w-5" />
+              Failed sync queue
+            </span>
+            <Badge variant={deadLetters.length > 0 ? 'destructive' : 'secondary'}>
+              {deadLetters.length} quarantined
+            </Badge>
+          </CardTitle>
+        </CardHeader>
+        <CardContent className="space-y-3">
+          <p className="text-sm text-muted-foreground">
+            Rows the sync server permanently refused. They are quarantined so they
+            cannot block later sales; fix the cause (clock skew, unsupported value)
+            and retry, or clear them once exported.
+          </p>
+          {deadMsg && <p className="text-xs text-muted-foreground">{deadMsg}</p>}
+          {deadLetters.length === 0 ? (
+            <p className="text-sm text-muted-foreground">Nothing quarantined.</p>
+          ) : (
+            <div className="space-y-2">
+              {deadLetters.map(entry => (
+                <div key={entry.seq} className="rounded-md border p-3 text-sm space-y-1">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-medium">
+                      {entry.table} #{entry.record_id ?? entry.seq}
+                    </span>
+                    <span className="text-xs text-muted-foreground">
+                      seq {entry.seq} · {new Date(entry.at).toLocaleString()}
+                    </span>
+                  </div>
+                  <p className="text-xs text-destructive break-all">{entry.error}</p>
+                  <div className="flex gap-2">
+                    <Button size="sm" variant="outline" onClick={() => void retryOne(entry.seq)}>
+                      Retry
+                    </Button>
+                  </div>
+                </div>
+              ))}
+              <div className="flex flex-wrap gap-2 pt-1">
+                <Button size="sm" variant="outline" onClick={() => void retryAll()}>
+                  Requeue all
+                </Button>
+                <Button size="sm" variant="ghost" onClick={clearAllDead}>
+                  Clear queue
+                </Button>
+              </div>
+            </div>
+          )}
+        </CardContent>
+      </Card>
+
       {/* Sync Status */}
       <Card>
         <CardHeader>

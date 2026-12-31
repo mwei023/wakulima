@@ -36,6 +36,7 @@ export function applyCors(req, res) {
     res.setHeader('vary', 'Origin');
     if (allowed) {
       res.setHeader('access-control-allow-origin', origin);
+      res.setHeader('access-control-allow-credentials', 'true');
       res.setHeader('access-control-expose-headers', 'x-server-time');
     }
   } else if (!list) {
@@ -63,6 +64,7 @@ export function handlePreflight(req, res) {
   res.writeHead(204, {
     'access-control-allow-methods': DEFAULT_ALLOW_METHODS,
     'access-control-allow-headers': DEFAULT_ALLOW_HEADERS,
+    'access-control-allow-credentials': 'true',
     'access-control-max-age': '600',
   });
   res.end();

@@ -1,6 +1,6 @@
-import { useState } from 'react';
+import { useState, useEffect } from 'react';
 import { useStore } from '@/store/useStore';
-import { Sale, Customer } from '@/types';
+import { Sale } from '@/types';
 import { useReactToPrint } from 'react-to-print';
 import { useRef } from 'react';
 import { Receipt } from '@/components/POS/Receipt';
@@ -8,15 +8,21 @@ import { Search, Printer, FileText } from 'lucide-react';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
 import { Button } from '@/components/ui/button';
-import { Badge } from '@/components/ui/badge';
 import { formatCurrency, formatDate } from '@/lib/utils';
+import { paymentMethodLabel } from '@/lib/saleTotals';
+import { getBusinessInfo, type BusinessInfo } from '@/lib/settings';
 import { toast } from '@/hooks/use-toast';
 
 export const ReceiptLookup = () => {
   const { sales, customers } = useStore();
   const [searchTerm, setSearchTerm] = useState('');
   const [foundSale, setFoundSale] = useState<Sale | null>(null);
+  const [businessInfo, setBusinessInfo] = useState<BusinessInfo>({ name: '', address: '', phone: '', email: '' });
   const receiptRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    void getBusinessInfo().then(setBusinessInfo);
+  }, []);
 
   const handleSearch = () => {
     const term = searchTerm.trim().toLowerCase();
@@ -107,7 +113,7 @@ export const ReceiptLookup = () => {
               </div>
               <div>
                 <span className="text-muted-foreground">Payment:</span>
-                <div className="font-medium capitalize">{foundSale.payment_method}</div>
+                <div className="font-medium capitalize">{paymentMethodLabel(foundSale.payment_method)}</div>
               </div>
               {foundSale.mpesa_reference && (
                 <div>
@@ -144,7 +150,7 @@ export const ReceiptLookup = () => {
                 ref={receiptRef}
                 sale={foundSale}
                 customer={customer}
-                businessInfo={{ name: 'Wakulima AgroVet', address: '', phone: '', email: '' }}
+                businessInfo={businessInfo}
               />
             </div>
           </CardContent>

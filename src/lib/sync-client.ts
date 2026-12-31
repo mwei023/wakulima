@@ -6,6 +6,8 @@ import {
   setMutationNotifier,
   recomputeDerivedState,
   addAudit,
+  stampNewEnvelope,
+  type LocalOutboxEntry,
 } from './db';
 import { STORE_ID } from '@/lib/backend';
 import { requireRole } from '@/lib/auth';
@@ -163,6 +165,9 @@ export interface DeadLetterEntry {
   error: string;
   code?: string;
   at: string;
+  /** Frozen wire row so it can be retried after the cause is fixed. */
+  record?: SyncRow;
+  children?: { table: string; records: SyncRow[] };
 }
 
 interface PendingGap {
@@ -206,8 +211,49 @@ export function clearDeadLettered(): void {
   setStatus({ deadLettered: 0 });
 }
 
-function quarantine(seq: number, table: string, recordId: string | null, error: string, code?: string): void {
-  const entry: DeadLetterEntry = { seq, table, record_id: recordId, error, code, at: new Date().toISOString() };
+/** Re-queue a quarantined row with a fresh envelope so the server can accept
+ *  it once the cause (clock skew, bad value) is fixed. */
+export async function retryDeadLetter(seq: number): Promise<boolean> {
+  const entry = readDeadLetter().find(e => e.seq === seq);
+  if (!entry?.record) return false;
+  const env = await stampNewEnvelope();
+  const row: LocalOutboxEntry = {
+    seq: env.device_seq,
+    table: entry.table,
+    record: { ...entry.record, device_seq: env.device_seq },
+  };
+  if (entry.children) {
+    row.children = {
+      table: entry.children.table,
+      records: entry.children.records.map(c => ({ ...c, device_seq: env.device_seq })),
+    };
+  }
+  await db.localOutbox.put(row);
+  const remaining = readDeadLetter().filter(e => e.seq !== seq);
+  localStorage.setItem(DEAD_LETTER_KEY, JSON.stringify(remaining));
+  writeGaps(readGaps().filter(g => g.device_seq !== seq));
+  setStatus({ deadLettered: remaining.length });
+  return true;
+}
+
+export async function retryAllDeadLetters(): Promise<number> {
+  let retried = 0;
+  for (const entry of [...readDeadLetter()]) {
+    if (await retryDeadLetter(entry.seq)) retried += 1;
+  }
+  return retried;
+}
+
+function quarantine(
+  seq: number,
+  table: string,
+  recordId: string | null,
+  error: string,
+  code?: string,
+  record?: SyncRow,
+  children?: { table: string; records: SyncRow[] },
+): void {
+  const entry: DeadLetterEntry = { seq, table, record_id: recordId, error, code, at: new Date().toISOString(), record, children };
   const all = [...readDeadLetter(), entry].slice(-MAX_DEAD_LETTERS);
   localStorage.setItem(DEAD_LETTER_KEY, JSON.stringify(all));
   writeGaps([...readGaps(), { device_seq: seq, table, record_id: recordId, reason: error.slice(0, 500) }]);
@@ -270,11 +316,26 @@ function mapCustomer(rec: SyncRow, existing?: Customer): Customer {
 }
 
 function mapSale(rec: SyncRow, existing?: Sale): Sale {
+  const paymentMethod = oneOf(rec.payment_method, ['cash', 'mpesa', 'credit'] as const, 'cash');
+  const payments = Array.isArray(rec.payments)
+    ? rec.payments.map((p: SyncRow) => ({
+        method: oneOf(p.method, ['cash', 'mpesa', 'credit'] as const, 'cash'),
+        amount: asNumber(p.amount),
+        reference: asOptionalText(p.reference),
+      }))
+    : undefined;
   return {
     id: asText(rec.id),
     customer_id: asNullableText(rec.customer_id),
     total_amount: asNumber(rec.total_amount),
-    payment_method: oneOf(rec.payment_method, ['cash', 'mpesa', 'credit'] as const, 'cash'),
+    payment_method: payments && payments.length > 0 ? payments : paymentMethod,
+    payments,
+    subtotal_amount: asOptionalNumber(rec.subtotal_amount),
+    discount_type: oneOf(rec.discount_type, ['none', 'percentage', 'fixed'] as const, 'none'),
+    discount_value: asOptionalNumber(rec.discount_value),
+    discount_amount: asOptionalNumber(rec.discount_amount),
+    tax_rate: asOptionalNumber(rec.tax_rate),
+    tax_amount: asOptionalNumber(rec.tax_amount),
     mpesa_reference: asOptionalText(rec.mpesa_reference),
     receipt_number: asOptionalNumber(rec.receipt_number),
     status: rec.status === 'voided' ? 'voided' : 'completed',
@@ -617,13 +678,14 @@ export async function pushOnce(): Promise<number> {
 
       if (parent) {
         await db.localOutbox.delete(parent.seq);
-        quarantine(parent.seq, parent.table, targetId, message, code);
+        quarantine(parent.seq, parent.table, targetId, message, code, parent.record, parent.children);
         continue;
       }
       if (childParent && childParent.children) {
         const kept = childParent.children.records.filter(c => String(c.id) !== targetId);
+        const failed = childParent.children.records.find(c => String(c.id) === targetId);
         await db.localOutbox.put({ ...childParent, children: { ...childParent.children, records: kept } });
-        quarantine(childParent.seq, childParent.children.table, targetId, message, code);
+        quarantine(childParent.seq, childParent.children.table, targetId, message, code, failed, { table: childParent.children.table, records: [failed!] });
         continue;
       }
       // Nothing identifiable (unknown table, bad envelope): drop the oldest
@@ -631,7 +693,7 @@ export async function pushOnce(): Promise<number> {
       const head = pending[0];
       if (!head) throw new Error(`sync push rejected: ${message}`);
       await db.localOutbox.delete(head.seq);
-      quarantine(head.seq, head.table, (head.record.id as string) ?? null, message, code);
+      quarantine(head.seq, head.table, (head.record.id as string) ?? null, message, code, head.record, head.children);
       continue;
     }
 

@@ -4,8 +4,9 @@ import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
-import { BarChart3, TrendingUp, DollarSign, Users, ShoppingCart, Download } from 'lucide-react';
-import { formatCurrency, formatDate, activeSales } from '@/lib/utils';
+import { BarChart3, TrendingUp, DollarSign, Users, Download } from 'lucide-react';
+import { formatCurrency, activeSales } from '@/lib/utils';
+import { paymentBreakdown } from '@/lib/saleTotals';
 
 export const ReportsView = () => {
   const { sales, customers, products } = useStore();
@@ -51,7 +52,9 @@ export const ReportsView = () => {
   }, 0);
 
   const salesByPayment = filteredSales.reduce((acc, sale) => {
-    acc[sale.payment_method] = (acc[sale.payment_method] || 0) + sale.total_amount;
+    for (const [method, amount] of Object.entries(paymentBreakdown(sale))) {
+      acc[method] = (acc[method] || 0) + amount;
+    }
     return acc;
   }, {} as Record<string, number>);
 

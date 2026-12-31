@@ -1,8 +1,8 @@
 import { useMemo, useState, useTransition } from 'react';
 import { useStore } from '@/store/useStore';
-import { useAuth } from '@/hooks/useAuth';
 import { useRole } from '@/hooks/useRole';
 import { activeSales, formatCurrency, formatDate } from '@/lib/utils';
+import { paymentMethodLabel } from '@/lib/saleTotals';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import {
@@ -30,7 +30,6 @@ export function SalesHistory() {
   const sales = useStore(s => s.sales);
   const customers = useStore(s => s.customers);
   const voidSale = useStore(s => s.voidSale);
-  const { user } = useAuth();
   const { isAdmin } = useRole();
   const [page, setPage] = useState(0);
   const [voidTarget, setVoidTarget] = useState<string | null>(null);
@@ -118,7 +117,7 @@ export function SalesHistory() {
                     <span className="text-sm text-muted-foreground">{formatDate(sale.timestamp)}</span>
                   </div>
                   <div className="mt-1 text-sm">
-                    {sale.customerName} · {sale.payment_method} ·{' '}
+                    {sale.customerName} · {paymentMethodLabel(sale.payment_method)} ·{' '}
                     {sale.items.map(i => `${i.quantity}× ${i.product_name}`).join(', ')}
                   </div>
                 </div>

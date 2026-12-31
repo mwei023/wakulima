@@ -1,7 +1,6 @@
 import { useState } from 'react';
 import { useStore } from '@/store/useStore';
-import { useRole } from '@/hooks/useRole';
-import { Plus, Truck, Package, Edit3, Trash2, CheckCircle2, X, Clock, Check } from 'lucide-react';
+import { Plus, Truck, Trash2, Clock, CheckCircle2 } from 'lucide-react';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
 import { Button } from '@/components/ui/button';
@@ -28,7 +27,6 @@ export const StockReceiving = () => {
     receivePurchaseOrderAction,
     cancelPurchaseOrderAction,
   } = useStore();
-  const { isAdmin } = useRole();
 
   const [supplierName, setSupplierName] = useState('');
   const [poItems, setPoItems] = useState<POItemForm[]>([]);

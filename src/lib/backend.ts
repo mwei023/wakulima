@@ -9,5 +9,5 @@ export interface LocalUser {
   id: string;
   email: string;
   full_name: string;
-  role: 'admin' | 'cashier';
+  role: 'owner' | 'admin' | 'manager' | 'cashier';
 }

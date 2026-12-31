@@ -189,7 +189,6 @@ describe('LAN receiver end-to-end', () => {
   });
 
   it('snapshots are pruned to the newest MAX_SNAPSHOTS and /latest serves the newest', async () => {
-    const baseline = (await (await fetch(`${base()}/snapshots`, { headers: authHeader })).json()).snapshots.length;
     // Build each push from the stored snapshot (the till's real corpus) and
     // only change meta — a fresh seed payload would (correctly) be refused by
     // the shrink guard, since that is the demo-data overwrite case.

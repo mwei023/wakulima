@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import { useState } from 'react';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -13,7 +13,7 @@ import { formatCurrency, formatDate } from '@/lib/utils';
 import { toast } from '@/hooks/use-toast';
 import { 
   Plus, Edit, Trash2, Phone, Mail, MapPin, 
-  TrendingUp, Package, AlertTriangle, CheckCircle, DollarSign 
+  TrendingUp, Package, AlertTriangle, DollarSign 
 } from 'lucide-react';
 
 interface Supplier {
@@ -74,9 +74,8 @@ export const SupplierManager = () => {
     }
   ]);
 
-  const [purchaseOrders, setPurchaseOrders] = useState<PurchaseOrder[]>([]);
+  const [purchaseOrders] = useState<PurchaseOrder[]>([]);
   const [isAddingSupplier, setIsAddingSupplier] = useState(false);
-  const [isCreatingPO, setIsCreatingPO] = useState(false);
   const [editingSupplier, setEditingSupplier] = useState<Supplier | null>(null);
   const [newSupplier, setNewSupplier] = useState({
     name: '',
@@ -140,26 +139,6 @@ export const SupplierManager = () => {
     toast({
       title: "Supplier Removed",
       description: "Supplier has been removed from the system"
-    });
-  };
-
-  const createPurchaseOrder = (supplierId: string, items: PurchaseOrder['items']) => {
-    const totalAmount = items.reduce((sum, item) => sum + item.total, 0);
-    
-    const po: PurchaseOrder = {
-      id: `PO-${Date.now()}`,
-      supplier_id: supplierId,
-      status: 'pending',
-      total_amount: totalAmount,
-      created_at: new Date().toISOString(),
-      expected_date: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString(), // 7 days from now
-      items
-    };
-
-    setPurchaseOrders([...purchaseOrders, po]);
-    toast({
-      title: "Purchase Order Created",
-      description: `PO ${po.id} created for ${formatCurrency(totalAmount)}`
     });
   };
 

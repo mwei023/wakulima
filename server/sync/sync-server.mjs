@@ -3,6 +3,7 @@ import crypto from 'node:crypto';
 import path from 'node:path';
 import pg from 'pg';
 import { applyCors, handlePreflight } from '../cors.mjs';
+import { handleAuth } from './auth-routes.mjs';
 import { runMigrations } from './migrate.mjs';
 
 /**
@@ -150,7 +151,12 @@ function mapPgError(err) {
   };
 }
 
-export function makeSyncServer(pool) {
+export function makeSyncServer(pool, config = {}) {
+  const cfg = {
+    secureCookies: config.secureCookies ?? (process.env.COOKIE_SECURE === 'true'),
+    bootstrapToken: config.bootstrapToken ?? (process.env.OWNER_BOOTSTRAP_TOKEN || process.env.ADMIN_TOKEN || ''),
+    appOrigin: config.appOrigin ?? (process.env.APP_ORIGIN || process.env.ALLOWED_ORIGINS?.split(',')[0]?.trim() || ''),
+  };
   const q = (text, params) => pool.query(text, params);
 
   function httpError(status, message) {
@@ -550,6 +556,10 @@ export function makeSyncServer(pool) {
       if (req.method === 'GET' && url.pathname === '/sync/pull') {
         return await handlePull(req, res, sendJson, url);
       }
+      if (url.pathname.startsWith('/auth/')) {
+        const handled = await handleAuth(req, res, url, sendJson, pool, cfg);
+        if (handled !== false) return;
+      }
       return sendJson(404, { ok: false, error: `No route: ${req.method} ${url.pathname}` });
     } catch (err) {
       const mapped = mapPgError(err);
@@ -616,7 +626,11 @@ export async function startSyncServer({ pool, port = 0, migrate = process.env.SY
       throw err;
     }
   }
-  const server = makeSyncServer(realPool);
+  const server = makeSyncServer(realPool, {
+    secureCookies: process.env.COOKIE_SECURE === 'true',
+    bootstrapToken: process.env.OWNER_BOOTSTRAP_TOKEN || process.env.ADMIN_TOKEN || '',
+    appOrigin: (process.env.ALLOWED_ORIGINS || '').split(',')[0].trim() || (process.env.DOMAIN ? `https://${process.env.DOMAIN}` : ''),
+  });
   await new Promise(resolve => server.listen(port, '0.0.0.0', resolve));
   return { server, pool: realPool, port: server.address().port };
 }

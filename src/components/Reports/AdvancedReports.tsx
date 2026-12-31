@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import { useState } from 'react';
 import { useStore } from '@/store/useStore';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
@@ -10,10 +10,11 @@ import {
   LineChart, Line, PieChart, Pie, Cell, Area, AreaChart
 } from 'recharts';
 import { 
-  TrendingUp, DollarSign, Users, Package, AlertTriangle, 
-  Calendar, Download, FileText, BarChart3 
+  DollarSign, Users, Package, AlertTriangle, 
+  Download, FileText 
 } from 'lucide-react';
-import { formatCurrency, formatDate, activeSales } from '@/lib/utils';
+import { formatCurrency, activeSales } from '@/lib/utils';
+import { paymentBreakdown } from '@/lib/saleTotals';
 import type { Customer } from '@/types';
 import { DateRange } from 'react-day-picker';
 import * as XLSX from 'xlsx';
@@ -80,7 +81,9 @@ export const AdvancedReports = () => {
     const paymentData: { [key: string]: number } = {};
     
     filteredSales.forEach(sale => {
-      paymentData[sale.payment_method] = (paymentData[sale.payment_method] || 0) + sale.total_amount;
+      for (const [method, amount] of Object.entries(paymentBreakdown(sale))) {
+        paymentData[method] = (paymentData[method] || 0) + amount;
+      }
     });
     
     return Object.entries(paymentData).map(([method, amount]) => ({
@@ -170,8 +173,8 @@ export const AdvancedReports = () => {
 
   const generatePDFReport = () => {
     const doc = new jsPDF();
-    const dailyData = getDailySalesData();
     const totalSales = filteredSales.reduce((sum, sale) => sum + sale.total_amount, 0) - totalRefunded;
+    const totalTax = filteredSales.reduce((sum, sale) => sum + (sale.tax_amount ?? 0), 0);
     const totalProfit = filteredSales.reduce((sum, sale) => {
       return sum + sale.items.reduce((itemSum, item) => {
         const product = products.find(p => p.id === item.product_id);
@@ -193,6 +196,7 @@ export const AdvancedReports = () => {
     
     doc.setFontSize(12);
     doc.text(`Total Sales: ${formatCurrency(totalSales)}`, 20, 80);
+    doc.text(`Tax collected: ${formatCurrency(totalTax)}`, 20, 140);
     doc.text(`Total Profit: ${formatCurrency(totalProfit)}`, 20, 90);
     doc.text(`Total Transactions: ${filteredSales.length}`, 20, 100);
     doc.text(`Refunds: ${formatCurrency(totalRefunded)}`, 20, 115);
@@ -239,7 +243,7 @@ export const AdvancedReports = () => {
               {formatCurrency(filteredSales.reduce((sum, sale) => sum + sale.total_amount, 0) - totalRefunded)}
             </div>
             <p className="text-xs text-muted-foreground">
-              {filteredSales.length} transactions
+              {filteredSales.length} transactions · tax {formatCurrency(filteredSales.reduce((sum, sale) => sum + (sale.tax_amount ?? 0), 0))}
             </p>
           </CardContent>
         </Card>
@@ -334,7 +338,7 @@ export const AdvancedReports = () => {
                       dataKey="value"
                       label={({ name, percent }) => `${name} ${(percent * 100).toFixed(0)}%`}
                     >
-                      {paymentData.map((entry, index) => (
+                      {paymentData.map((_, index) => (
                         <Cell key={`cell-${index}`} fill={colors[index % colors.length]} />
                       ))}
                     </Pie>
@@ -409,7 +413,7 @@ export const AdvancedReports = () => {
               </CardHeader>
               <CardContent>
                 <div className="space-y-3">
-                  {inventoryInsights.fastMovingProducts.map((product, index) => (
+                  {inventoryInsights.fastMovingProducts.map((product) => (
                     <div key={product.id} className="flex items-center justify-between p-3 border rounded">
                       <div>
                         <p className="font-medium">{product.name}</p>
@@ -452,7 +456,7 @@ export const AdvancedReports = () => {
             </CardHeader>
             <CardContent>
               <div className="space-y-3">
-                {topCustomers.map((customerData, index) => (
+                {topCustomers.map((customerData) => (
                   <div key={customerData.customer.id} className="flex items-center justify-between p-3 border rounded">
                     <div>
                       <p className="font-medium">{customerData.customer.name}</p>

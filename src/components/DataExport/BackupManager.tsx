@@ -1,4 +1,4 @@
-import { useState, useRef } from 'react';
+import { useState, useRef, useEffect } from 'react';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
@@ -13,7 +13,7 @@ import {
 } from 'lucide-react';
 import * as XLSX from 'xlsx';
 import jsPDF from 'jspdf';
-import { createBackupPayload, saveRollingBackup, restoreFromPayload, BackupPayload } from '@/lib/backup';
+import { createBackupPayload, saveRollingBackup, restoreFromPayload, listBackups, getBackup, MAX_BACKUPS, BackupPayload } from '@/lib/backup';
 import { markManualExport } from '@/lib/backupReminder';
 import { backupPayloadSchema } from '@/lib/backupSchema';
 import { getLanBackupConfig, fetchLatestLanSnapshot, type LanSnapshot } from '@/lib/lanBackup';
@@ -28,6 +28,37 @@ export const BackupManager = () => {
   const [lanSnapshot, setLanSnapshot] = useState<LanSnapshot | null>(null);
   const [lanState, setLanState] = useState<'idle' | 'checking' | 'restoring'>('idle');
   const [lanError, setLanError] = useState<string | null>(null);
+  const [localBackups, setLocalBackups] = useState<{ id: number; created_at: string }[]>([]);
+  const [preview, setPreview] = useState<BackupPayload | null>(null);
+  const [restoringId, setRestoringId] = useState<number | null>(null);
+
+  const loadLocalBackups = async () => {
+    try { setLocalBackups(await listBackups()); } catch { /* ignore */ }
+  };
+  const previewLocalBackup = async (id: number) => {
+    try { setPreview(await getBackup(id)); } catch { setPreview(null); }
+  };
+  const restoreLocalBackup = async (id: number) => {
+    if (!confirm('Restore this local backup? Current data will be replaced.')) return;
+    setIsRestoring(true);
+    setRestoringId(id);
+    try {
+      const payload = await getBackup(id);
+      if (!payload) throw new Error('Backup not found');
+      await restoreFromPayload(payload, { skipRoleCheck: true });
+      await loadData();
+      await loadLocalBackups();
+      setPreview(null);
+      toast({ title: 'Restore complete', description: `Restored from local backup #${id}` });
+    } catch (error) {
+      toast({ title: 'Restore failed', description: error instanceof Error ? error.message : 'Unknown error', variant: 'destructive' });
+    } finally {
+      setIsRestoring(false);
+      setRestoringId(null);
+    }
+  };
+
+  useEffect(() => { void loadLocalBackups(); }, []);
 
   const exportToExcel = async (dataType: 'all' | 'products' | 'customers' | 'sales') => {
     setIsExporting(true);
@@ -544,6 +575,50 @@ export const BackupManager = () => {
           </CardContent>
         </Card>
       </div>
+
+      {/* Rolling local backups (Phase 11) */}
+      <Card>
+        <CardHeader>
+          <CardTitle className="flex items-center gap-2">
+            <Database className="h-5 w-5" />
+            Rolling local backups
+          </CardTitle>
+        </CardHeader>
+        <CardContent className="space-y-3">
+          <p className="text-sm text-muted-foreground">
+            On-device snapshots (last {MAX_BACKUPS} kept). Preview one to inspect its counts, or restore it to replace the current shop data.
+          </p>
+          {localBackups.length === 0 ? (
+            <p className="text-sm text-muted-foreground">No local backups yet.</p>
+          ) : (
+            <div className="space-y-2">
+              {localBackups.map(b => (
+                <div key={b.id} className="flex flex-wrap items-center justify-between gap-2 rounded-md border p-3">
+                  <span className="text-sm font-medium">Backup #{b.id} · {formatDate(b.created_at)}</span>
+                  <div className="flex gap-2">
+                    <Button size="sm" variant="outline" onClick={() => void previewLocalBackup(b.id)}>Preview</Button>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      disabled={isRestoring}
+                      onClick={() => void restoreLocalBackup(b.id)}
+                    >
+                      {restoringId === b.id ? 'Restoring…' : 'Restore'}
+                    </Button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+          {preview && (
+            <div className="rounded-md border p-3 text-sm space-y-1">
+              <p className="font-medium">Preview: schema v{preview.schema_version}, created {formatDate(preview.created_at)}</p>
+              <p>Products: {preview.products.length} · Customers: {preview.customers.length} · Sales: {preview.sales.length}</p>
+              <p>Returns: {preview.returns.length} · Payments: {preview.payments.length} · Adjustments: {preview.adjustments.length}</p>
+            </div>
+          )}
+        </CardContent>
+      </Card>
 
       {/* Restore from the LAN backup receiver (ADR-001 Phase 2.1) */}
       <Card>

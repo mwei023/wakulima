@@ -14,6 +14,9 @@ export interface Product {
   updated_at: string;
   /** Events-anchored opening (ADR-002 §3.1): stock = opening − Σsales + Σreturns ± Σadjustments. */
   opening_stock?: number;
+  /** FIFO batch label and expiry (Phase 6); optional for legacy products. */
+  batch_number?: string;
+  expiry_date?: string | null;
   // ---- sync envelope (ADR-002 §2; stamped by the v7 migration and every write) ----
   device_id?: string;
   device_seq?: number;
@@ -75,7 +78,22 @@ export interface Sale {
   customer_id: string | null;
   /** Integer cents (KES × 100) — see utils.kesToCents. */
   total_amount: number;
-  payment_method: 'cash' | 'mpesa' | 'credit';
+  payment_method: PaymentMethodInput;
+  /**
+   * Itemized payment breakdown (Phase 8). Absent for legacy single-method
+   * sales; the primary method is always `payment_method`.
+   */
+  payments?: PaymentSplit[];
+  /**
+   * Pricing breakdown (Phase 7 + tax). All money is integer cents.
+   * `total_amount` = subtotal_amount − discount_amount + tax_amount.
+   */
+  subtotal_amount?: number;
+  discount_type?: DiscountType;
+  discount_value?: number;
+  discount_amount?: number;
+  tax_rate?: number;
+  tax_amount?: number;
   /**
    * M-Pesa reference (phone or confirmation code) when payment_method is
    * 'mpesa'. Validated in POSInterface, stored verbatim, printed on receipt.
@@ -179,4 +197,60 @@ export interface CartItem {
   product: Product;
   quantity: number;
   total: number;
+  /** Per-line discount (Phase 7); 'none' when absent. */
+  discount_type?: 'none' | 'percentage' | 'fixed';
+  discount_value?: number;
+}
+
+export type DiscountType = 'none' | 'percentage' | 'fixed';
+
+export interface PaymentSplit {
+  method: 'cash' | 'mpesa' | 'credit';
+  amount: number; // integer cents
+  reference?: string;
+}
+
+export type PaymentMethod = 'cash' | 'mpesa' | 'credit';
+
+/** A sale may be paid by one method or by several (Phase 8). */
+export type PaymentMethodInput = PaymentMethod | PaymentSplit[];
+
+export interface StockBatch {
+  id?: number;
+  product_id: string;
+  batch_number: string;
+  expiry_date: string; // YYYY-MM-DD
+  quantity: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ProcessSaleOptions {
+  discount_type?: DiscountType;
+  discount_value?: number;
+  tax_rate?: number;
+  /** Itemized splits (Phase 8). When present, payment_method becomes this array. */
+  payments?: PaymentSplit[];
+  /** Override the subtotal (defaults to Σ line totals). */
+  subtotal?: number;
+}
+
+export interface StocktakeItem {
+  product_id: string;
+  product_name: string;
+  system_quantity: number;
+  counted_quantity: number;
+  delta: number;
+}
+
+export interface Stocktake {
+  id: string;
+  user_id: string;
+  created_at: string;
+  status: 'draft' | 'submitted';
+  note?: string;
+  items: StocktakeItem[];
+  // ---- local-only (not part of the sync wire in this phase) ----
+  device_id?: string;
+  device_seq?: number;
 }

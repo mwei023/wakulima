@@ -8,9 +8,6 @@ import {
   voidLocalSale,
   createCreditPayment,
   createStockAdjustment,
-  createOpeningBalanceEvent,
-  computeProductStock,
-  computeCustomerBalance,
   recomputeDerivedState,
   DEVICE_SEQ_KEY,
   SYNC_PUSH_ACK_KEY,
@@ -220,6 +217,74 @@ describe('v7 envelope: events reproduce the materialized state', () => {
     // Sold-through is flagged to audit exactly once, never silently hidden.
     const audits = await db.localAudit.where('action').equals('stock_sold_through').toArray();
     expect(audits.some(a => a.record_id === product.id)).toBe(true);
+  });
+});
+
+describe('return lifecycle: exchange, pending → void → complete, pending → complete', () => {
+  it('an exchange restocks stock but does not reduce the customer balance', async () => {
+    const product = (await db.localProducts.toArray())[0];
+    const customer = (await db.localCustomers.toArray()).find(c => c.id !== 'walk-in')!;
+
+    const saleId = await processLocalSale(
+      STORE_ID, customer.id, 'credit',
+      [{ product_id: product.id, product_name: product.name, quantity: 1, unit_price: 100000, total_line: 100000 }],
+      100000,
+    );
+    const stockBefore = (await db.localProducts.get(product.id))!.stock_quantity;
+    const balanceBefore = (await db.localCustomers.get(customer.id))!.outstanding_balance;
+
+    const ret = await createLocalReturn({
+      sale_id: saleId, product_id: product.id, quantity: 1,
+      reason: 'upgrade', return_type: 'exchange', notes: '',
+    });
+    await updateLocalReturnStatus(ret.id, 'completed');
+
+    // Goods come back, but an exchange hands a replacement: no refund/credit.
+    expect((await db.localProducts.get(product.id))!.stock_quantity).toBe(stockBefore + 1);
+    expect((await db.localCustomers.get(customer.id))!.outstanding_balance).toBe(balanceBefore);
+  });
+
+  it('a pending return cannot be completed after its sale is voided', async () => {
+    const product = (await db.localProducts.toArray())[0];
+    const customer = (await db.localCustomers.toArray()).find(c => c.id !== 'walk-in')!;
+    const saleId = await processLocalSale(
+      STORE_ID, customer.id, 'credit',
+      [{ product_id: product.id, product_name: product.name, quantity: 1, unit_price: 50000, total_line: 50000 }],
+      50000,
+    );
+    const ret = await createLocalReturn({
+      sale_id: saleId, product_id: product.id, quantity: 1,
+      reason: 'wrong size', return_type: 'refund', notes: '',
+    });
+    expect(ret.status).toBe('pending');
+
+    await voidLocalSale(saleId, 'customer changed mind', null);
+    await expect(updateLocalReturnStatus(ret.id, 'completed')).rejects.toThrow(/voided/);
+    // Still pending, nothing double-restocked.
+    expect((await db.localReturns.get(ret.id))!.status).toBe('pending');
+  });
+
+  it('a pending return completes normally and restocks/refunds', async () => {
+    const product = (await db.localProducts.toArray())[0];
+    const customer = (await db.localCustomers.toArray()).find(c => c.id !== 'walk-in' && c.outstanding_balance > 0)!;
+
+    const saleId = await processLocalSale(
+      STORE_ID, customer.id, 'credit',
+      [{ product_id: product.id, product_name: product.name, quantity: 2, unit_price: 40000, total_line: 80000 }],
+      80000,
+    );
+    const stockBefore = (await db.localProducts.get(product.id))!.stock_quantity;
+    const balanceBefore = (await db.localCustomers.get(customer.id))!.outstanding_balance;
+
+    const ret = await createLocalReturn({
+      sale_id: saleId, product_id: product.id, quantity: 1,
+      reason: 'defective', return_type: 'refund', notes: '',
+    });
+    expect(ret.status).toBe('pending');
+    await updateLocalReturnStatus(ret.id, 'completed');
+
+    expect((await db.localProducts.get(product.id))!.stock_quantity).toBe(stockBefore + 1);
+    expect((await db.localCustomers.get(customer.id))!.outstanding_balance).toBe(balanceBefore - 40000);
   });
 });
 

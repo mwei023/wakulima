@@ -15,7 +15,8 @@ import { toast } from '@/hooks/use-toast';
 import { db, offlineManager } from '@/lib/db';
 import { normalizeKenyanPhone, validateMpesaReference } from '@/lib/mpesa';
 import { getMpesaPaymentStatus, isMpesaConfigured, requestStkPush } from '@/lib/mpesaClient';
-import { Product, Sale } from '@/types';
+import { Product, Sale, PaymentSplit, DiscountType } from '@/types';
+import { getBusinessInfo, getTaxRate, type BusinessInfo } from '@/lib/settings';
 
 export const POSInterface = () => {
   const {
@@ -41,6 +42,12 @@ export const POSInterface = () => {
   const [showScanner, setShowScanner] = useState(false);
   const [lastSale, setLastSale] = useState<Sale | null>(null);
   const [isProcessing, setIsProcessing] = useState(false);
+  const [businessInfo, setBusinessInfo] = useState<BusinessInfo>({ name: '', address: '', phone: '', email: '' });
+  const [taxRate, setTaxRate] = useState(0);
+  const [discountType, setDiscountType] = useState<DiscountType>('none');
+  const [discountValue, setDiscountValue] = useState(0);
+  const [splitMode, setSplitMode] = useState(false);
+  const [payments, setPayments] = useState<PaymentSplit[]>([]);
   const [isOnline, setIsOnline] = useState(() => offlineManager.getOnlineStatus());
   const receiptRef = useRef<HTMLDivElement>(null);
 
@@ -48,6 +55,11 @@ export const POSInterface = () => {
     const listener = (online: boolean) => setIsOnline(online);
     offlineManager.addStatusListener(listener);
     return () => offlineManager.removeStatusListener(listener);
+  }, []);
+
+  useEffect(() => {
+    void getBusinessInfo().then(setBusinessInfo);
+    void getTaxRate().then(setTaxRate);
   }, []);
 
   // Leaving M-Pesa clears any in-flight STK push message.
@@ -131,20 +143,21 @@ export const POSInterface = () => {
     }
   };
 
-  const businessInfo = {
-    name: "Wakulima Agrovet",
-    address: "Kiserian, Kajiado County, Kenya",
-    phone: "+254 700 123 456",
-    email: "info@wakulima-agrovet.com"
-  };
-
-  const filteredProducts = products.filter(product =>
+const filteredProducts = products.filter(product =>
     product.name.toLowerCase().includes(searchTerm.toLowerCase()) ||
     product.category.toLowerCase().includes(searchTerm.toLowerCase()) ||
     (product.barcode && product.barcode.toLowerCase().includes(searchTerm.toLowerCase()))
   );
 
-  const cartTotal = cart.reduce((sum, item) => sum + item.total, 0);
+  const cartSubtotal = cart.reduce((sum, item) => sum + item.total, 0);
+  const cartDiscount = (() => {
+    if (discountType === 'percentage') return Math.round((cartSubtotal * Math.max(0, Math.min(100, discountValue))) / 100);
+    if (discountType === 'fixed') return Math.min(cartSubtotal, Math.max(0, Math.round(discountValue)));
+    return 0;
+  })();
+  const cartTaxable = Math.max(0, cartSubtotal - cartDiscount);
+  const cartTax = Math.round((cartTaxable * Math.max(0, Math.min(100, taxRate))) / 100);
+  const cartTotal = cartTaxable + cartTax;
   const cartItemCount = cart.reduce((sum, item) => sum + item.quantity, 0);
 
   const addProductToCart = (product: Product) => {
@@ -226,6 +239,10 @@ export const POSInterface = () => {
     updateCartQuantity(productId, newQuantity);
   };
 
+  const updatePayment = (index: number, patch: Partial<PaymentSplit>) => {
+    setPayments(prev => prev.map((p, i) => (i === index ? { ...p, ...patch } : p)));
+  };
+
   const calculateProfit = () => {
     return cart.reduce((sum, item) => {
       const product = products.find(p => p.id === item.product.id);
@@ -269,6 +286,22 @@ export const POSInterface = () => {
     const totalSnapshot = cartTotal;
     const customerSnapshot = selectedCustomer;
 
+    const salePayments: PaymentSplit[] | undefined = splitMode && payments.length > 0
+      ? payments.map(p => ({ ...p, amount: Math.round(p.amount) }))
+      : undefined;
+    if (salePayments) {
+      const paid = salePayments.reduce((sum, p) => sum + p.amount, 0);
+      if (paid !== Math.round(cartTotal) || salePayments.some(p => p.amount <= 0)) {
+        toast({
+          title: "Split payment total mismatch",
+          description: `Payments total ${formatCurrency(paid)} but the sale total is ${formatCurrency(Math.round(cartTotal))}. Adjust the split amounts.`,
+          variant: "destructive"
+        });
+        setIsProcessing(false);
+        return;
+      }
+    }
+
     // Check credit limit if paying with credit
     if (paymentMethod === 'credit' && customerSnapshot) {
       if (customerSnapshot.id === 'walk-in') {
@@ -293,7 +326,16 @@ export const POSInterface = () => {
       }
     }
 
-    const saleId = await completeSale(paymentMethod, paymentMethod === 'mpesa' ? mpesaReference.trim() : undefined);
+    const saleId = await completeSale(
+        splitMode && salePayments ? 'cash' : paymentMethod,
+        paymentMethod === 'mpesa' ? mpesaReference.trim() : undefined,
+        {
+          discount_type: discountType,
+          discount_value: discountValue,
+          tax_rate: taxRate,
+          payments: salePayments,
+        }
+      );
     if (!saleId) {
       toast({
         title: "Sale Failed",
@@ -559,10 +601,81 @@ export const POSInterface = () => {
                     Credit
                   </Button>
                 </div>
+                <label className="flex items-center gap-2 mt-2 text-sm">
+                  <input
+                    type="checkbox"
+                    checked={splitMode}
+                    onChange={e => {
+                      setSplitMode(e.target.checked);
+                      if (e.target.checked) setPayments([{ method: 'cash', amount: Math.round(cartTotal) }]);
+                      else setPayments([]);
+                    }}
+                  />
+                  Split payment (multiple methods)
+                </label>
+                {splitMode && (
+                  <div className="space-y-2 mt-2">
+                    {payments.map((p, index) => (
+                      <div key={index} className="flex gap-2 items-center">
+                        <Select
+                          value={p.method}
+                          onValueChange={(value) => updatePayment(index, { method: value as PaymentSplit['method'] })}
+                        >
+                          <SelectTrigger className="w-32">
+                            <SelectValue />
+                          </SelectTrigger>
+                          <SelectContent>
+                            <SelectItem value="cash">Cash</SelectItem>
+                            <SelectItem value="mpesa">M-Pesa</SelectItem>
+                            <SelectItem value="credit">Credit</SelectItem>
+                          </SelectContent>
+                        </Select>
+                        <Input
+                          type="number"
+                          min={0}
+                          value={p.amount / 100}
+                          onChange={e => updatePayment(index, { amount: Math.round(Number(e.target.value) * 100) })}
+                          placeholder="Amount (KES)"
+                          className="flex-1"
+                        />
+                        {p.method === 'mpesa' && (
+                          <Input
+                            value={p.reference ?? ''}
+                            onChange={e => updatePayment(index, { reference: e.target.value })}
+                            placeholder="M-Pesa code"
+                            maxLength={32}
+                            className="flex-1"
+                          />
+                        )}
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="ghost"
+                          onClick={() => setPayments(prev => prev.filter((_, i) => i !== index))}
+                        >
+                          <XCircle className="h-4 w-4" />
+                        </Button>
+                      </div>
+                    ))}
+                    <div className="flex gap-2 items-center">
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        onClick={() => setPayments(prev => [...prev, { method: 'cash', amount: 0 }])}
+                      >
+                        Add method
+                      </Button>
+                      <span className="text-sm text-muted-foreground">
+                        Paid {formatCurrency(payments.reduce((s, p) => s + Math.round(p.amount), 0))} / {formatCurrency(Math.round(cartTotal))}
+                      </span>
+                    </div>
+                  </div>
+                )}
               </div>
 
               {/* M-Pesa: optional Daraja STK push + mandatory confirmation code */}
-              {paymentMethod === 'mpesa' && (
+              {!splitMode && paymentMethod === 'mpesa' && (
                 <div className="space-y-3">
                   {mpesaServiceReady && (
                     <div className="rounded-md border p-3 space-y-2">
@@ -639,7 +752,21 @@ export const POSInterface = () => {
               )}
 
               {/* Totals */}
-              <div className="border-t pt-4">
+              <div className="border-t pt-4 space-y-1">
+                <div className="flex justify-between text-sm text-muted-foreground">
+                  <span>Subtotal:</span>
+                  <span>{formatCurrency(cartSubtotal)}</span>
+                </div>
+                {cartDiscount > 0 && (
+                  <div className="flex justify-between text-sm text-success">
+                    <span>Discount:</span>
+                    <span>-{formatCurrency(cartDiscount)}</span>
+                  </div>
+                )}
+                <div className="flex justify-between text-sm text-muted-foreground">
+                  <span>Tax ({taxRate}%):</span>
+                  <span>{formatCurrency(cartTax)}</span>
+                </div>
                 <div className="flex justify-between text-lg font-bold">
                   <span>Total:</span>
                   <span>{formatCurrency(cartTotal)}</span>
@@ -648,6 +775,43 @@ export const POSInterface = () => {
                   <span>Est. Profit:</span>
                   <span className="text-success">{formatCurrency(calculateProfit())}</span>
                 </div>
+              </div>
+
+              {/* Discount */}
+              <div className="rounded-md border p-3 space-y-2">
+                <div className="flex items-center justify-between">
+                  <span className="text-sm font-medium">Discount</span>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant={discountType !== 'none' ? 'default' : 'outline'}
+                    onClick={() => setDiscountType(discountType === 'none' ? 'percentage' : 'none')}
+                  >
+                    {discountType === 'none' ? 'Add discount' : 'Remove discount'}
+                  </Button>
+                </div>
+                {discountType !== 'none' && (
+                  <div className="flex gap-2">
+                    <Select value={discountType} onValueChange={(value) => setDiscountType(value as DiscountType)}>
+                      <SelectTrigger className="w-40">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="percentage">Percentage</SelectItem>
+                        <SelectItem value="fixed">Fixed amount</SelectItem>
+                      </SelectContent>
+                    </Select>
+                    <Input
+                      type="number"
+                      min={0}
+                      step={discountType === 'percentage' ? '0.01' : '1'}
+                      value={discountValue}
+                      onChange={e => setDiscountValue(Number(e.target.value))}
+                      placeholder={discountType === 'percentage' ? '10' : '0'}
+                      className="flex-1"
+                    />
+                  </div>
+                )}
               </div>
 
               {/* Checkout Button */}

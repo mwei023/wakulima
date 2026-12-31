@@ -1,11 +1,12 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { recoverShop } from './recovery';
-import { createBackupPayload, type BackupPayload } from './backup';
-import { db, RECEIPT_BASE_KEY } from './db';
-import { hasLocalUsers, listLocalUsers, signInWithPin } from './auth';
+import { createBackupPayload, saveRollingBackup, getBackup, latestBackupMeta, restoreFromPayload, type BackupPayload } from './backup';
+import { db, RECEIPT_BASE_KEY, processLocalSale, createCreditPayment, createLocalReturn, updateLocalReturnStatus, createStockAdjustment } from './db';
+import { hasLocalUsers, listLocalUsers, signInWithPin, setSession } from './auth';
 import { getSyncConfig } from './sync-client';
 import { getLanBackupConfig } from './lanBackup';
 import { seedTestFixtures } from '@/test/fixtures';
+import { STORE_ID } from './backend';
 
 const SERVER = 'https://shop.example.com';
 const CODE = 'shop-code-123';
@@ -74,6 +75,66 @@ beforeEach(async () => {
 
 afterEach(() => {
   vi.unstubAllGlobals();
+});
+
+describe('full-ledger restore after a wipe', () => {
+  it('restores sales, credit payments, returns and stock adjustments', async () => {
+    await seedTestFixtures();
+    const admin = listLocalUsers().find(u => u.role === 'admin')!;
+    setSession(admin);
+    const product = (await db.localProducts.toArray())[0];
+    const customer = (await db.localCustomers.toArray()).find(c => c.id !== 'walk-in')!;
+
+    const saleId = await processLocalSale(
+      STORE_ID,
+      customer.id,
+      'credit',
+      [{ product_id: product.id, product_name: product.name, quantity: 2, unit_price: product.selling_price, total_line: product.selling_price * 2 }],
+      product.selling_price * 2,
+    );
+    await createCreditPayment({ customer_id: customer.id, amount: 10000, method: 'cash' });
+    const ret = await createLocalReturn({
+      sale_id: saleId, product_id: product.id, quantity: 1,
+      reason: 'changed mind', return_type: 'refund', notes: '',
+    });
+    await updateLocalReturnStatus(ret.id, 'completed');
+    await createStockAdjustment({ product_id: product.id, delta: 3, reason: 'stocktake', note: 'cycle count' });
+
+    const stockExpected = (await db.localProducts.get(product.id))!.stock_quantity;
+    const balanceExpected = (await db.localCustomers.get(customer.id))!.outstanding_balance;
+
+    await saveRollingBackup();
+    const latest = (await latestBackupMeta())!;
+    const payload = await getBackup(latest.id)!;
+    expect(payload.sales.length).toBeGreaterThan(0);
+    expect(payload.payments.length).toBeGreaterThan(0);
+    expect(payload.returns.length).toBeGreaterThan(0);
+    expect(payload.adjustments.length).toBeGreaterThan(0);
+
+    // Simulate the reported wipe: every main table, including the event
+    // tables, is emptied before the restore.
+    await db.transaction(
+      'rw',
+      [db.localProducts, db.localCustomers, db.localSales, db.localReturns, db.localAudit, db.localPayments, db.localAdjustments, db.localMeta, db.localOutbox],
+      async () => {
+        await Promise.all([
+          db.localProducts.clear(), db.localCustomers.clear(), db.localSales.clear(),
+          db.localReturns.clear(), db.localAudit.clear(), db.localPayments.clear(),
+          db.localAdjustments.clear(), db.localMeta.clear(), db.localOutbox.clear(),
+        ]);
+      },
+    );
+    expect(await db.localPayments.count()).toBe(0);
+    expect(await db.localAdjustments.count()).toBe(0);
+
+    await restoreFromPayload(payload);
+    expect(await db.localPayments.count()).toBe(payload.payments.length);
+    expect(await db.localAdjustments.count()).toBe(payload.adjustments.length);
+    expect(await db.localReturns.count()).toBe(payload.returns.length);
+    expect(await db.localSales.count()).toBe(payload.sales.length);
+    expect((await db.localProducts.get(product.id))!.stock_quantity).toBe(stockExpected);
+    expect((await db.localCustomers.get(customer.id))!.outstanding_balance).toBe(balanceExpected);
+  });
 });
 
 describe('fresh-device shop recovery', () => {

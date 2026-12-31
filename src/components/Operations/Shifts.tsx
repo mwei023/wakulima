@@ -1,7 +1,6 @@
 import { useState } from 'react';
 import { useStore } from '@/store/useStore';
-import { useRole } from '@/hooks/useRole';
-import { Clock, Lock, Unlock, DollarSign, AlertTriangle, CheckCircle2, Printer } from 'lucide-react';
+import { Lock, Unlock, Printer } from 'lucide-react';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
 import { Button } from '@/components/ui/button';
@@ -12,8 +11,7 @@ import { toast } from '@/hooks/use-toast';
 import { Shift } from '@/types';
 
 export const Shifts = () => {
-  const { shifts, openShiftAction, closeShiftAction, getActiveShiftAction } = useStore();
-  const { isAdmin } = useRole();
+  const { shifts, openShiftAction, closeShiftAction } = useStore();
   const [openingFloat, setOpeningFloat] = useState('');
   const [closingCash, setClosingCash] = useState('');
   const [notes, setNotes] = useState('');

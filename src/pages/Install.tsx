@@ -1,6 +1,6 @@
 import { useState, useEffect } from "react";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Smartphone, Download, Share, Home, CheckCircle2 } from "lucide-react";
 import { useNavigate } from "react-router-dom";
 
@@ -81,9 +81,9 @@ const Install = () => {
                   </p>
                 </div>
               </div>
-              <Button onClick={() => navigate('/dashboard')} className="w-full mt-4">
-                Go to Dashboard
-              </Button>
+              <Button                 onClick={() => navigate('/app')} className="w-full mt-4">
+                  Go to App
+                </Button>
             </CardContent>
           </Card>
         )}
