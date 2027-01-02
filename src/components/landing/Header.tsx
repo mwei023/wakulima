@@ -1,11 +1,9 @@
-import { SHOP } from "./content";
-
-export default function Header() {
+export default function Header({ name, phone }: { name: string; phone: string }) {
   return (
     <header className="wa-bar wa-wrap">
-      <strong>{SHOP.name}</strong>
+      <strong>{name}</strong>
       <nav>
-        <a href={`tel:+${SHOP.phone}`}>Call us</a>
+        <a href={`tel:${phone.replace(/[^\d+]/g, "")}`}>Call us</a>
         <a href="/login">Staff sign in</a>
       </nav>
     </header>

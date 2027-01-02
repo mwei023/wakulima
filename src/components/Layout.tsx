@@ -290,12 +290,6 @@ export const Layout = () => {
               <Package className="h-4 w-4" />
               <span className="hidden sm:inline">Inventory</span>
             </TabsTrigger>
-            {isAdmin && (
-              <TabsTrigger value="receiving" className="flex items-center gap-2">
-                <Plus className="h-4 w-4" />
-                <span className="hidden sm:inline">Receiving</span>
-              </TabsTrigger>
-            )}
             <TabsTrigger value="customers" className="flex items-center gap-2">
               <Users className="h-4 w-4" />
               <span className="hidden sm:inline">Customers</span>

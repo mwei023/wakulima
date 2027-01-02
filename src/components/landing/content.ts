@@ -7,12 +7,17 @@ export const SHOP = {
   landmark: "Kiserian town", // TODO: add a landmark
 };
 
-export const whatsapp = (text = "Hello Wakulima Agrovet, I would like to order:") =>
-  `https://wa.me/${SHOP.phone}?text=${encodeURIComponent(text)}`;
+export const whatsapp = (
+  text = "",
+  name = SHOP.name,
+  phone = SHOP.phone,
+) => {
+  const message = text || `Hello ${name}, I would like to order:`;
+  return `https://wa.me/${phone.replace(/[^\d]/g, "")}?text=${encodeURIComponent(message)}`;
+};
 
-export const directions = `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(
-  `${SHOP.name} ${SHOP.town}`,
-)}`;
+export const directions = (address = `${SHOP.name} ${SHOP.town}`, name = SHOP.name) =>
+  `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(address || name)}`;
 
 export const CATEGORIES = [
   ["Animal health", "Dewormers, tick control and vet supplies."],

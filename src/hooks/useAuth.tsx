@@ -2,12 +2,19 @@ import { useState, useEffect, createContext, useContext } from 'react';
 import { login as apiLogin, logout as apiLogout, getSession as apiGetSession } from '@/lib/auth-api';
 import type { AuthUser } from '@/lib/auth-api';
 import type { LocalUser } from '@/lib/backend';
+import {
+  getSession,
+  setServerSessionUser,
+  setSession,
+  signInWithPin,
+} from '@/lib/auth';
 
 interface AuthContextType {
   user: LocalUser | null;
   loading: boolean;
   needsSetup: boolean;
   signIn: (email: string, password: string) => Promise<{ ok: true } | { ok: false; error: string }>;
+  signInWithPin: (userId: string, pin: string) => Promise<{ ok: true } | { ok: false; error: string }>;
   signOut: () => Promise<void>;
 }
 
@@ -28,10 +35,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       const session = await apiGetSession();
       if (cancelled) return;
       if (session?.user) {
-        setUser(toLocalUser(session.user));
+        const signedInUser = toLocalUser(session.user);
+        setServerSessionUser(signedInUser);
+        setUser(signedInUser);
         setNeedsSetup(false);
       } else {
-        setUser(null);
+        const localUser = getSession();
+        setServerSessionUser(null);
+        setUser(localUser);
         setNeedsSetup(false);
       }
       setLoading(false);
@@ -42,7 +53,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const signIn = async (email: string, password: string) => {
     try {
       const session = await apiLogin(email, password);
-      setUser(toLocalUser(session.user));
+      const signedInUser = toLocalUser(session.user);
+      setServerSessionUser(signedInUser);
+      setUser(signedInUser);
       setNeedsSetup(false);
       return { ok: true as const };
     } catch (err) {
@@ -50,13 +63,33 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     }
   };
 
+  const signInWithLocalPin = async (userId: string, pin: string) => {
+    const localUser = signInWithPin(userId, pin);
+    if (!localUser) {
+      return { ok: false as const, error: 'Incorrect PIN or account locked' };
+    }
+    setServerSessionUser(null);
+    setUser(localUser);
+    setNeedsSetup(false);
+    return { ok: true as const };
+  };
+
   const signOut = async () => {
     try { await apiLogout(); } catch { /* ignore */ }
+    setSession(null);
+    setServerSessionUser(null);
     setUser(null);
   };
 
   return (
-    <AuthContext.Provider value={{ user, loading, needsSetup, signIn, signOut }}>
+    <AuthContext.Provider value={{
+      user,
+      loading,
+      needsSetup,
+      signIn,
+      signInWithPin: signInWithLocalPin,
+      signOut,
+    }}>
       {children}
     </AuthContext.Provider>
   );

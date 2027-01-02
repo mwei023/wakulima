@@ -1,6 +1,6 @@
 import { CATEGORIES, OFFERS, whatsapp } from "./content";
 
-export default function Features() {
+export default function Features({ name, phone }: { name: string; phone: string }) {
   return (
     <>
       {OFFERS.length > 0 && (
@@ -20,7 +20,7 @@ export default function Features() {
             <li key={title}>
               <h3>{title}</h3>
               <p>{detail}</p>
-              <a href={whatsapp(`Hello, do you have ${title.toLowerCase()} in stock?`)}>Ask about stock</a>
+              <a href={whatsapp(`Hello ${name}, do you have ${title.toLowerCase()} in stock?`, name, phone)}>Ask about stock</a>
             </li>
           ))}
         </ul>

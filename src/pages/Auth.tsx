@@ -12,7 +12,7 @@ import { Leaf } from 'lucide-react';
 
 export default function Auth() {
   const navigate = useNavigate();
-  const { signIn, needsSetup } = useAuth();
+  const { signInWithPin, needsSetup } = useAuth();
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -53,12 +53,12 @@ export default function Auth() {
         role: 'admin',
         pin,
       });
-      const result = await signIn(admin.id, pin);
+      const result = await signInWithPin(admin.id, pin);
       if (!result.ok) {
         setError((result as { ok: false; error: string }).error);
         return;
       }
-      navigate('/');
+      navigate('/app');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not create admin account');
     } finally {
@@ -95,13 +95,13 @@ export default function Auth() {
     }
     setLoading(true);
     try {
-      const result = await signIn(selectedUser.id, loginPin);
+      const result = await signInWithPin(selectedUser.id, loginPin);
       if (!result.ok) {
         setError((result as { ok: false; error: string }).error);
         setLoginPin('');
         return;
       }
-      navigate('/');
+      navigate('/app');
     } finally {
       setLoading(false);
     }
